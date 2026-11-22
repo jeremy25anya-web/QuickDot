@@ -13,7 +13,7 @@ import {
 } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
-import { FeedItem } from '../core/feed-item';
+import { FeedItem, TransferStatus } from '../core/feed-item';
 import { clearHostToken, hostTokenFor } from '../core/host-token';
 import { fileExtension, formatSize } from '../core/limits';
 import { NoticeService } from '../core/notice.service';
@@ -401,6 +401,25 @@ export class Room implements OnInit, OnDestroy {
 
   fileIconLabel(name: string): string {
     return (fileExtension(name) || 'FILE').slice(0, 4).toUpperCase();
+  }
+
+  percent(transfer: TransferStatus): number {
+    return Math.round(transfer.progress * 100);
+  }
+
+  transferLabel(transfer: TransferStatus): string {
+    switch (transfer.state) {
+      case 'queued':
+        return 'Waiting to send';
+      case 'waiting':
+        return 'Room is busy, trying again shortly';
+      case 'sending':
+        return `Sending ${this.percent(transfer)}%`;
+      case 'receiving':
+        return `Receiving ${this.percent(transfer)}%`;
+      case 'failed':
+        return transfer.error ?? 'Failed to send';
+    }
   }
 
   formatSize(bytes: number): string {

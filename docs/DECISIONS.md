@@ -841,3 +841,102 @@ effect runs the effect exactly once.
 **Consequences:** Needs a frontend redeploy to reach production (see
 KNOWLEDGE.md). Any future service that is written to from an effect should
 use `update()` rather than read-then-set.
+
+## ADR-0029: Serialize every outbound WebSocket write; backpressure between sender and receiver
+
+**Date:** 2026-11-22 · **Status:** Accepted
+
+**Context:** Production Sentry showed two linked errors. QUICKDOT-API-1: an
+`IllegalStateException` thrown from `KeepAliveScheduler.sendPing` inside
+Tomcat's `WsRemoteEndpointImplBase` state check. QUICKDOT-WEB-5: a browser
+`RangeError` in `getUint32` while decoding a chunk. A user sent a PDF
+between two laptops; the sender saw it, the receiver never did, while plain
+text kept arriving. The cause: a Tomcat WebSocket session allows one writer
+at a time, and three threads wrote to the same session with no
+coordination: the 20 s keep-alive ping (`scheduling-1`), text relays, and
+file-chunk relays from the sender's handler thread. A multi-chunk file has
+many chances to overlap a ping; a one-line text message almost never does.
+When writes overlapped, Tomcat threw (API-1) or emitted a damaged frame
+that the client's decoder choked on (WEB-5). The decoder threw out of
+`onmessage`, so the file was never assembled.
+
+A second, quieter problem sat behind it: the relay never slowed down for a
+slow receiver. The browser queued the whole file on the socket, and the
+server forwarded at the sender's speed. At 25 MB this was tolerable; at
+100 MB it would grow unbounded queues.
+
+**Decision:**
+1. Every session is wrapped in Spring's `ConcurrentWebSocketSessionDecorator`
+   when the participant joins (15 s send-time limit, 8 MB buffer limit). The
+   wrapper is what `SessionRegistry` stores, so the keep-alive scheduler and
+   the relay paths all write through it. The handler resolves the wrapper
+   from a session attribute for the one session Spring hands in directly.
+2. Backpressure: before forwarding a chunk, the handler holds the sender's
+   read loop while a receiver's queue is above a 2 MB soft limit (up to
+   10 s). Not reading from the sender's socket makes TCP, then the browser's
+   `bufferedAmount`, push back on the sender. The 8 MB hard limit still
+   drops a receiver that genuinely can't keep up, and its client reconnects.
+3. The client decoder validates the frame (length, id bounds) and throws a
+   typed `ChunkFrameError`; `handleMessage` catches it and malformed JSON,
+   so one bad frame cannot break message handling.
+4. The browser sender pauses while `socket.bufferedAmount` is above 4 MB.
+5. When a sender disconnects mid-file, or a transfer is aborted, peers get a
+   new `file-aborted {transferId}` and discard the partial file. Before,
+   they held it indefinitely.
+
+**Consequences:** `QuickDotWebSocketHandlerTest` has a test that runs pings
+and a chunk relay concurrently against a socket that fails on overlapping
+writes. It fails against the old wiring and passes now (checked by
+temporarily bypassing the wrapper). Sends to a receiver that exceeds the
+hard limit are dropped silently (`sendQuiet` swallows the wrapper's
+`SessionLimitExceededException`), consistent with the existing best-effort
+rule. A blocked sender thread holds one Tomcat worker for up to 10 s; rooms
+cap at 8 participants, so this is bounded.
+
+## ADR-0030: Albums and 100 MB files: acknowledged transfers, per-file status, byte budget
+
+**Date:** 2026-11-22 · **Status:** Accepted
+
+**Context:** Multi-selecting an album failed in three ways. The room
+allowed 10 uploads per minute, so files 11 onward were refused. The
+client sent `file-start` and immediately streamed chunks without waiting for
+an answer, so a refused file still pushed its whole body at a server that
+discarded it. And the refusal came back as a bare `error` with no
+indication of which file, so the client showed a generic toast and left the
+file looking sent. The product also wanted a path to 100 MB files.
+
+**Decision:**
+- **Protocol:** the server answers every valid `file-start` with
+  `file-accepted {transferId}`. Every refusal and mid-transfer abort carries
+  the `transferId` (`ErrorMessage.transferId`, null for non-file errors).
+  The client sends no bytes until accepted. The new messages are mirrored in
+  `protocol.ts` and listed in SPEC §5.
+- **Client queue:** each selected file appears immediately as "Waiting to
+  send", then shows "Sending n%" with a progress bar, or a per-file failure
+  reason. One failing file no longer affects the others. A refused
+  `RATE_LIMITED` file waits 4 s and retries (up to 20 times) instead of
+  failing. A queued file waits up to 20 s for a dropped connection to
+  return. Receivers see an incoming file with a progress bar from
+  `file-start`, not only after the last byte.
+- **Limits** (spec §6 table updated; defaults, tune after load testing):
+  max file 25 MB → **100 MB**; uploads per room 10 → **30 per minute**; new
+  **1 GiB total declared bytes per room**
+  (`relay.room.max-bytes`, `ROOM_BYTES_LIMIT`). The count limit exists to stop
+  floods, not to cap an album; the byte budget is what actually bounds
+  bandwidth per room now that a single file can be 100 MB. 200 items × 100 MB
+  would otherwise be 20 GB in one 30-minute room. Reservations are rolled
+  back if the file is refused later in the same check.
+- 256 KB chunks and the WebSocket buffer sizing are unchanged.
+
+**Consequences:** One extra round trip per file. The per-room limit means a
+100 MB file at ~5 MB/s occupies a sender for ~20 s, and the one-upload-at-a-
+time rule (spec §6) still serializes an album; this is by design for now (see
+IDEAS.md for parallel streams). Receivers hold an in-flight file in browser
+memory until `file-end`; at 100 MB that is acceptable on desktop but should
+be revisited for low-memory phones (IDEAS.md). `legal/TERMS-OF-SERVICE.md`
+and the landing/terms copy still say 25 MB and need the lawyer-reviewed
+text updated by a human (KNOWLEDGE.md). Backend shipping needs a Fly
+deploy and the frontend a Cloudflare Pages deploy, in that order, or old
+clients will not understand `file-accepted` (they ignore unknown types and
+send chunks immediately; the server accepts that, so ordering is safe in
+either direction).

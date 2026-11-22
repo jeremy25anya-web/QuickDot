@@ -1,5 +1,6 @@
 package ca.amartian.quickdot.relay;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.stereotype.Component;
@@ -20,6 +21,15 @@ public class FileTransferRegistry {
 
     public void remove(String transferId) {
         transfers.remove(transferId);
+    }
+
+    /** Drops and returns every in-flight upload from one connection (it disconnected mid-file). */
+    public List<FileTransfer> removeAllFrom(String participantId) {
+        List<FileTransfer> dropped = transfers.values().stream()
+                .filter(t -> t.senderId().equals(participantId))
+                .toList();
+        dropped.forEach(t -> transfers.remove(t.transferId()));
+        return dropped;
     }
 
     /** Spec §6: 1 concurrent upload per connection. */

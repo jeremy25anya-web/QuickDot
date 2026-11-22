@@ -143,12 +143,14 @@ joiner does not compute its own expiry, the server sends it.
 | client→server | `file-chunk` | binary frame, prefixed/framed with `transferId` + sequence |
 | client→server | `file-end` | `{ transferId }` |
 | server→client | `file-*` | relayed equivalents carrying `from` |
+| server→client | `file-accepted` | `{ transferId }` — uploader only; send no chunks before it (ADR-0030) |
+| server→client | `file-aborted` | `{ transferId }` — peers discard the partial file (ADR-0029) |
 | both | `ping` / `pong` | keepalive |
 | server→client | `error` | `{ code, message }` (e.g. `FILE_TOO_LARGE`, `TYPE_BLOCKED`, `RATE_LIMITED`) |
 
 **File transfer:** chunked (256 KB chunks). The server relays chunks
 straight through to other participants without buffering the whole file, and
-rejects the transfer as soon as declared `size` > 25 MB or cumulative bytes
+rejects the transfer as soon as declared `size` > 100 MB or cumulative bytes
 exceed the cap. Configure the WebSocket container's max binary/text buffer sizes
 to accommodate one chunk plus overhead.
 
@@ -167,7 +169,8 @@ trusted.** These are the "robust, not fragile" requirements.
 
 | Rule | Default |
 |------|---------|
-| Max file size | 25 MB (hard reject) |
+| Max file size | 100 MB (hard reject; was 25 MB, ADR-0030) |
+| Bytes relayed per room | 1 GiB total over the room's life (ADR-0030) |
 | Chunk size | 256 KB |
 | Blocked extensions | `exe bat cmd com msi scr ps1 sh bash vbs vbe jar apk deb dmg pkg app gadget cpl msc wsf hta reg` |
 | MIME verification | Magic-byte sniff; reject if sniffed type is executable or contradicts a claimed-safe type |
@@ -176,7 +179,7 @@ trusted.** These are the "robust, not fragile" requirements.
 | Max participants per room | 8 |
 | Max items per room | 200 |
 | Text messages | ≤ 30 per connection per 10s, then throttle |
-| Uploads | ≤ 10 per room per minute; 1 concurrent upload per connection |
+| Uploads | ≤ 30 per room per minute (was 10, ADR-0030); 1 concurrent upload per connection |
 | Room TTL | 30 min from creation (global, not per-joiner) |
 | Idle timeout | ping every 20s; drop after ~2 missed pongs |
 | Empty-room grace | reclaim 30s after last participant leaves |

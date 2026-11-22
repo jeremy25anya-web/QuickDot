@@ -1,0 +1,265 @@
+import { TestBed } from '@angular/core/testing';
+import { vi } from 'vitest';
+
+import { decodeChunkFrame, encodeChunkFrame } from './chunk-frame';
+import { RoomService } from './room.service';
+
+/** Minimal stand-in for the browser WebSocket: records what was sent, lets a test push server messages. */
+class FakeWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  static instances: FakeWebSocket[] = [];
+
+  readyState = FakeWebSocket.OPEN;
+  binaryType = 'blob';
+  bufferedAmount = 0;
+  sent: (string | ArrayBuffer)[] = [];
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  constructor(readonly url: string) {
+    FakeWebSocket.instances.push(this);
+  }
+
+  send(data: string | ArrayBuffer): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.readyState = FakeWebSocket.CLOSED;
+  }
+
+  /** Pushes a server message to the client. */
+  receive(message: object): void {
+    this.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  }
+
+  receiveBinary(buffer: ArrayBuffer): void {
+    this.onmessage?.({ data: buffer } as MessageEvent);
+  }
+
+  get controlMessages(): { type: string; [key: string]: unknown }[] {
+    return this.sent.filter((s): s is string => typeof s === 'string').map((s) => JSON.parse(s));
+  }
+
+  get binaryFrames(): ArrayBuffer[] {
+    return this.sent.filter((s): s is ArrayBuffer => typeof s !== 'string');
+  }
+}
+
+const flush = async () => {
+  for (let i = 0; i < 10; i++) {
+    await Promise.resolve();
+  }
+};
+
+function makeFile(name: string, bytes: number, type = 'audio/mpeg'): File {
+  return new File([new Uint8Array(bytes)], name, { type });
+}
+
+describe('RoomService file transfer', () => {
+  let service: RoomService;
+  let socket: FakeWebSocket;
+  const realWebSocket = globalThis.WebSocket;
+  const realCreateObjectUrl = URL.createObjectURL;
+
+  beforeEach(() => {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    URL.createObjectURL = () => 'blob:test';
+    URL.revokeObjectURL = () => undefined;
+    // Older jsdom Blobs have no arrayBuffer(); the service only needs the bytes.
+    if (!Blob.prototype.arrayBuffer) {
+      Blob.prototype.arrayBuffer = function (this: Blob) {
+        return new Promise<ArrayBuffer>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result as ArrayBuffer);
+          reader.readAsArrayBuffer(this);
+        });
+      };
+    }
+
+    service = TestBed.inject(RoomService);
+    service.connect('ABC234');
+    socket = FakeWebSocket.instances[0];
+    socket.receive({
+      type: 'welcome',
+      you: { id: 'me', name: 'Brave Otter' },
+      participants: [{ id: 'p1', name: 'Quiet Heron' }],
+      expiresAt: new Date(Date.now() + 30 * 60_000).toISOString()
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    globalThis.WebSocket = realWebSocket;
+    URL.createObjectURL = realCreateObjectUrl;
+  });
+
+  const startOf = (name: string) => socket.controlMessages.filter((m) => m.type === 'file-start' && m['name'] === name);
+
+  it('does not send any bytes until the server accepts the file', async () => {
+    service.sendFile(makeFile('a.mp3', 1000));
+    await flush();
+
+    expect(socket.controlMessages.map((m) => m.type)).toEqual(['file-start']);
+    expect(socket.binaryFrames).toHaveLength(0);
+
+    const transferId = socket.controlMessages[0]['transferId'] as string;
+    socket.receive({ type: 'file-accepted', transferId });
+    await vi.waitFor(() => expect(socket.controlMessages.map((m) => m.type)).toEqual(['file-start', 'file-end']));
+
+    expect(socket.binaryFrames).toHaveLength(1);
+    expect(decodeChunkFrame(socket.binaryFrames[0]).transferId).toBe(transferId);
+    expect(service.items()[0].transfer).toBeUndefined();
+  });
+
+  it('fails only the refused file and still sends the rest of an album', async () => {
+    service.sendFile(makeFile('one.mp3', 500));
+    service.sendFile(makeFile('two.mp3', 500));
+    service.sendFile(makeFile('three.mp3', 500));
+    expect(service.items().map((i) => i.transfer?.state)).toEqual(['queued', 'queued', 'queued']);
+
+    // File 1 is refused outright.
+    await flush();
+    const first = startOf('one.mp3')[0]['transferId'] as string;
+    socket.receive({ type: 'error', code: 'ROOM_ITEM_LIMIT', message: 'This room has reached its item limit', transferId: first });
+    await vi.waitFor(() => expect(startOf('two.mp3')).toHaveLength(1));
+
+    // Files 2 and 3 go through.
+    socket.receive({ type: 'file-accepted', transferId: startOf('two.mp3')[0]['transferId'] });
+    await vi.waitFor(() => expect(startOf('three.mp3')).toHaveLength(1));
+    socket.receive({ type: 'file-accepted', transferId: startOf('three.mp3')[0]['transferId'] });
+    await vi.waitFor(() => expect(socket.controlMessages.filter((m) => m.type === 'file-end')).toHaveLength(2));
+
+    const [one, two, three] = service.items();
+    expect(one.transfer?.state).toBe('failed');
+    expect(one.transfer?.error).toContain('item limit');
+    expect(two.transfer).toBeUndefined();
+    expect(three.transfer).toBeUndefined();
+    // No bytes were ever streamed for the refused file.
+    const sentIds = socket.binaryFrames.map((b) => decodeChunkFrame(b).transferId);
+    expect(sentIds).not.toContain(first);
+  });
+
+  it('retries a file the room rate-limited instead of dropping it', async () => {
+    vi.useFakeTimers();
+    service.sendFile(makeFile('album-11.mp3', 500));
+    await vi.advanceTimersByTimeAsync(0);
+
+    const id = startOf('album-11.mp3')[0]['transferId'] as string;
+    socket.receive({ type: 'error', code: 'RATE_LIMITED', message: 'Too many uploads in this room', transferId: id });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(service.items()[0].transfer?.state).toBe('waiting');
+    expect(startOf('album-11.mp3')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(4_100); // past the retry delay
+    expect(startOf('album-11.mp3')).toHaveLength(2);
+
+    socket.receive({ type: 'file-accepted', transferId: id });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(socket.controlMessages.some((m) => m.type === 'file-end')).toBe(true);
+    expect(service.items()[0].transfer).toBeUndefined();
+  });
+
+  it('fails a file the server never answers instead of hanging the queue', async () => {
+    vi.useFakeTimers();
+    service.sendFile(makeFile('silent.mp3', 500));
+    await vi.advanceTimersByTimeAsync(10_500);
+
+    expect(service.items()[0].transfer?.state).toBe('failed');
+    expect(socket.binaryFrames).toHaveLength(0);
+  });
+
+  it('pauses when the socket is backed up and resumes once it drains', async () => {
+    vi.useFakeTimers();
+    socket.bufferedAmount = 50 * 1024 * 1024;
+    service.sendFile(makeFile('big.zip', 300 * 1024)); // two chunks
+    await vi.advanceTimersByTimeAsync(0);
+    socket.receive({ type: 'file-accepted', transferId: startOf('big.zip')[0]['transferId'] });
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(socket.binaryFrames).toHaveLength(0); // held back
+
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(socket.binaryFrames).toHaveLength(2);
+  });
+
+  it('stops sending and marks the file failed when the server aborts it mid-stream', async () => {
+    vi.useFakeTimers();
+    socket.bufferedAmount = 50 * 1024 * 1024; // hold it between chunks
+    service.sendFile(makeFile('cut.zip', 600 * 1024));
+    await vi.advanceTimersByTimeAsync(0);
+    const id = startOf('cut.zip')[0]['transferId'] as string;
+    socket.receive({ type: 'file-accepted', transferId: id });
+    await vi.advanceTimersByTimeAsync(50);
+
+    socket.receive({ type: 'error', code: 'FILE_TOO_LARGE', message: 'File exceeds the 100 MB limit', transferId: id });
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(service.items()[0].transfer?.state).toBe('failed');
+    expect(socket.controlMessages.some((m) => m.type === 'file-end')).toBe(false);
+  });
+
+  it('shows an incoming file with progress, then completes it', () => {
+    socket.receive({
+      type: 'file-start',
+      from: { id: 'p1', name: 'Quiet Heron' },
+      transferId: 'in-1',
+      name: 'song.mp3',
+      mime: 'audio/mpeg',
+      size: 10
+    });
+    expect(service.items()[0].transfer).toEqual({ state: 'receiving', progress: 0 });
+    expect(service.items()[0].url).toBeUndefined();
+
+    socket.receiveBinary(encodeChunkFrame('in-1', 0, new Uint8Array(5)));
+    expect(service.items()[0].transfer?.progress).toBe(0.5);
+
+    socket.receiveBinary(encodeChunkFrame('in-1', 1, new Uint8Array(5)));
+    socket.receive({ type: 'file-end', from: { id: 'p1', name: 'Quiet Heron' }, transferId: 'in-1' });
+
+    const item = service.items()[0];
+    expect(item.transfer).toBeUndefined();
+    expect(item.url).toBe('blob:test');
+    expect(item.size).toBe(10);
+  });
+
+  it('drops a half-received file when the sender is aborted', () => {
+    socket.receive({
+      type: 'file-start',
+      from: { id: 'p1', name: 'Quiet Heron' },
+      transferId: 'in-2',
+      name: 'song.mp3',
+      mime: 'audio/mpeg',
+      size: 10
+    });
+    socket.receiveBinary(encodeChunkFrame('in-2', 0, new Uint8Array(5)));
+
+    socket.receive({ type: 'file-aborted', transferId: 'in-2' });
+
+    expect(service.items()).toHaveLength(0);
+  });
+
+  // The production crash: a malformed binary frame threw RangeError out of onmessage.
+  it('survives a malformed binary frame and keeps handling messages', () => {
+    expect(() => socket.receiveBinary(new ArrayBuffer(2))).not.toThrow();
+    expect(() => socket.onmessage?.({ data: '{not json' } as MessageEvent)).not.toThrow();
+
+    socket.receive({ type: 'text', from: { id: 'p1', name: 'Quiet Heron' }, id: 'm1', text: 'still here' });
+    expect(service.items().at(-1)?.text).toBe('still here');
+  });
+
+  it('accepts files up to 100 MB and refuses larger ones before sending anything', () => {
+    const tooBig = { name: 'huge.zip', size: 101 * 1024 * 1024, type: 'application/zip' } as File;
+    service.sendFile(tooBig);
+    expect(socket.sent).toHaveLength(0);
+    expect(service.items()).toHaveLength(0);
+  });
+});

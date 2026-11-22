@@ -12,6 +12,23 @@ a record of what was asked and answered.
 
 ## Open
 
+- [ ] **Deploy ADR-0029/0030 (album + PDF fix), then verify with two real
+      devices.** Not deployed yet; only local tests have run. Deploy the
+      backend to Fly first, then the frontend to Cloudflare Pages (either
+      order is safe, see ADR-0030). Then: (1) laptop to laptop, send a PDF
+      and watch it arrive; (2) multi-select 15+ songs and confirm each shows
+      its own progress; (3) send one ~90 MB file; (4) watch Sentry for
+      QUICKDOT-API-1 / QUICKDOT-WEB-5 to stop recurring, then resolve them.
+- [ ] **Check Fly machine size for 100 MB files.** The relay doesn't buffer
+      whole files, but each receiver can queue up to 8 MB and the sender's
+      thread waits on slow receivers. If `fly.toml` is on the smallest
+      shared machine, run `tools/loadtest/loadtest.py` with larger files
+      before announcing the 100 MB limit.
+- [ ] **Update the lawyer-reviewed legal copy.** `legal/TERMS-OF-SERVICE.md`
+      (line 38) and its rendered page still say files are capped at 25 MB.
+      Changed in code to 100 MB (ADR-0030); left untouched because the
+      legal text is under review.
+
 - [x] **Redeploy the frontend for ADR-0028** (room-ended hang). Until it
       ships, everyone still in a room freezes when the host ends it. Then
       re-record the demo video.

@@ -14,6 +14,8 @@ import ca.amartian.quickdot.room.Room;
 import ca.amartian.quickdot.room.RoomFullException;
 import ca.amartian.quickdot.room.RoomRegistry;
 import ca.amartian.quickdot.ws.protocol.ErrorMessage;
+import ca.amartian.quickdot.ws.protocol.FileAbortedMessage;
+import ca.amartian.quickdot.ws.protocol.FileAcceptedMessage;
 import ca.amartian.quickdot.ws.protocol.FileEndMessage;
 import ca.amartian.quickdot.ws.protocol.FileStartMessage;
 import ca.amartian.quickdot.ws.protocol.JoinedMessage;
@@ -28,6 +30,7 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.locks.LockSupport;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.BinaryMessage;
@@ -35,6 +38,7 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.AbstractWebSocketHandler;
+import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -47,6 +51,11 @@ import tools.jackson.databind.ObjectMapper;
 public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
 
     static final String ATTR_PARTICIPANT_ID = "participantId";
+    /** The thread-safe wrapper every outbound send must go through (see {@link #outbound}). */
+    static final String ATTR_OUTBOUND = "outboundSession";
+    /** Longest a sender is held back waiting for a slow receiver to drain before we stop waiting. */
+    private static final long BACKPRESSURE_MAX_WAIT_NANOS = 10_000_000_000L;
+    private static final long BACKPRESSURE_POLL_NANOS = 2_000_000L;
 
     private final RoomRegistry roomRegistry;
     private final FunNameGenerator nameGenerator;
@@ -61,6 +70,10 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
     private final IpHasher ipHasher;
     private final int maxItemsPerRoom;
     private final long maxFileSizeBytes;
+    private final long maxRoomBytes;
+    private final int sendTimeLimitMs;
+    private final int sendBufferLimitBytes;
+    private final int sendSoftLimitBytes;
 
     public QuickDotWebSocketHandler(
             RoomRegistry roomRegistry,
@@ -75,7 +88,11 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
             AuditLog auditLog,
             IpHasher ipHasher,
             @Value("${room.max-items:200}") int maxItemsPerRoom,
-            @Value("${relay.file.max-size-bytes:26214400}") long maxFileSizeBytes) {
+            @Value("${relay.file.max-size-bytes:104857600}") long maxFileSizeBytes,
+            @Value("${relay.room.max-bytes:1073741824}") long maxRoomBytes,
+            @Value("${ws.send-time-limit-ms:15000}") int sendTimeLimitMs,
+            @Value("${ws.send-buffer-limit-bytes:8388608}") int sendBufferLimitBytes,
+            @Value("${ws.send-soft-limit-bytes:2097152}") int sendSoftLimitBytes) {
         this.roomRegistry = roomRegistry;
         this.nameGenerator = nameGenerator;
         this.sessionRegistry = sessionRegistry;
@@ -89,6 +106,10 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
         this.ipHasher = ipHasher;
         this.maxItemsPerRoom = maxItemsPerRoom;
         this.maxFileSizeBytes = maxFileSizeBytes;
+        this.maxRoomBytes = maxRoomBytes;
+        this.sendTimeLimitMs = sendTimeLimitMs;
+        this.sendBufferLimitBytes = sendBufferLimitBytes;
+        this.sendSoftLimitBytes = sendSoftLimitBytes;
     }
 
     @Override
@@ -110,8 +131,14 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
             return;
         }
 
+        // A raw WebSocketSession allows one writer at a time. The keep-alive ping,
+        // text relays and file-chunk relays all write from different threads, so
+        // every outbound send goes through this wrapper, which serializes them.
+        WebSocketSession outbound = new ConcurrentWebSocketSessionDecorator(
+                session, sendTimeLimitMs, sendBufferLimitBytes);
         session.getAttributes().put(ATTR_PARTICIPANT_ID, participant.id());
-        sessionRegistry.register(participant.id(), session);
+        session.getAttributes().put(ATTR_OUTBOUND, outbound);
+        sessionRegistry.register(participant.id(), outbound);
         auditLog.participantJoined(roomCode, ipHasher.hash(participant.ip()));
 
         Room room = roomOpt.get();
@@ -197,35 +224,55 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
         }
 
         if (declaredSize > maxFileSizeBytes) {
-            sendQuiet(session, ErrorMessage.of("FILE_TOO_LARGE", "File exceeds the 25 MB limit"));
+            rejectFile(session, transferId, "FILE_TOO_LARGE", tooLargeMessage());
             return;
         }
         if (blockedExtensions.isBlocked(name)) {
-            sendQuiet(session, ErrorMessage.of("TYPE_BLOCKED", "This file type isn't allowed"));
+            rejectFile(session, transferId, "TYPE_BLOCKED", "This file type isn't allowed");
             return;
         }
         if (fileTransferRegistry.hasActiveUpload(participantId)) {
-            sendQuiet(session, ErrorMessage.of("UPLOAD_IN_PROGRESS", "Finish your current upload first"));
+            rejectFile(session, transferId, "UPLOAD_IN_PROGRESS", "Finish your current upload first");
+            return;
+        }
+        if (!room.tryReserveBytes(declaredSize, maxRoomBytes)) {
+            rejectFile(session, transferId, "ROOM_BYTES_LIMIT", "This room has shared as much as it can");
             return;
         }
         if (!uploadRateLimiter.tryAcquire(room.code())) {
-            sendQuiet(session, ErrorMessage.of("RATE_LIMITED", "Too many uploads in this room — slow down"));
+            room.releaseBytes(declaredSize);
+            rejectFile(session, transferId, "RATE_LIMITED", "Too many uploads in this room — slow down");
             return;
         }
         if (!room.tryIncrementItemCount(maxItemsPerRoom)) {
-            sendQuiet(session, ErrorMessage.of("ROOM_ITEM_LIMIT", "This room has reached its item limit"));
+            room.releaseBytes(declaredSize);
+            rejectFile(session, transferId, "ROOM_ITEM_LIMIT", "This room has reached its item limit");
             return;
         }
 
         Participant sender = findParticipant(room, participantId);
-        if (sender == null) {
+        String mime = node.path("mime").asString("");
+        if (sender == null || !fileTransferRegistry.start(
+                new FileTransfer(transferId, room.code(), participantId, name, mime, declaredSize))) {
+            room.releaseBytes(declaredSize);
+            room.releaseItem();
+            if (sender != null) {
+                rejectFile(session, transferId, "TRANSFER_ID_IN_USE", "That transfer id is already in use");
+            }
             return;
         }
-        String mime = node.path("mime").asString("");
-        fileTransferRegistry.start(new FileTransfer(transferId, room.code(), participantId, name, mime, declaredSize));
 
+        sendQuiet(session, FileAcceptedMessage.of(transferId));
         broadcastToOthers(room, participantId, FileStartMessage.of(
                 new ParticipantView(sender.id(), sender.name()), transferId, name, mime, declaredSize));
+    }
+
+    private String tooLargeMessage() {
+        return "File exceeds the " + (maxFileSizeBytes / (1024 * 1024)) + " MB limit";
+    }
+
+    private void rejectFile(WebSocketSession session, String transferId, String code, String message) {
+        sendQuiet(session, ErrorMessage.forTransfer(transferId, code, message));
     }
 
     private void handleFileChunk(WebSocketSession session, String participantId, ByteBuffer raw) {
@@ -251,7 +298,7 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
 
         long totalAfterThisChunk = transfer.addBytes(frame.payload());
         if (totalAfterThisChunk > transfer.declaredSize() || totalAfterThisChunk > maxFileSizeBytes) {
-            abortTransfer(session, transfer, "FILE_TOO_LARGE", "File exceeds the 25 MB limit");
+            abortTransfer(session, transfer, "FILE_TOO_LARGE", tooLargeMessage());
             return;
         }
 
@@ -321,7 +368,14 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
     /** Drops the transfer and tells the uploader why — peers just see the transfer stop. */
     private void abortTransfer(WebSocketSession session, FileTransfer transfer, String code, String message) {
         fileTransferRegistry.remove(transfer.transferId());
-        sendQuiet(session, ErrorMessage.of(code, message));
+        sendQuiet(session, ErrorMessage.forTransfer(transfer.transferId(), code, message));
+        notifyAborted(transfer);
+    }
+
+    /** Tells the other participants to discard the half-received file. */
+    private void notifyAborted(FileTransfer transfer) {
+        roomRegistry.findActiveRoom(transfer.roomCode()).ifPresent(room ->
+                broadcastToOthers(room, transfer.senderId(), FileAbortedMessage.of(transfer.transferId())));
     }
 
     private Room activeRoomOrNull(WebSocketSession session) {
@@ -343,6 +397,8 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
         if (roomCode == null || participantId == null) {
             return;
         }
+        // A sender that vanishes mid-file would otherwise leave receivers holding a partial file forever.
+        fileTransferRegistry.removeAllFrom(participantId).forEach(this::notifyAborted);
         roomRegistry.leave(roomCode, participantId);
         sessionRegistry.unregister(participantId);
         textRateLimiter.clear(participantId);
@@ -364,30 +420,63 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
             if (participant.id().equals(excludeParticipantId)) {
                 continue;
             }
-            sessionRegistry.find(participant.id()).ifPresent(session -> sendBinaryQuiet(session, frame));
+            sessionRegistry.find(participant.id()).ifPresent(session -> {
+                awaitCapacity(session);
+                sendBinaryQuiet(session, frame);
+            });
+        }
+    }
+
+    /**
+     * Resolves the serialized wrapper for a connection. Sessions Spring hands to
+     * the callbacks are the raw ones; sessions pulled from the registry are
+     * already wrapped and pass through unchanged.
+     */
+    private WebSocketSession outbound(WebSocketSession session) {
+        if (session.getAttributes().get(ATTR_OUTBOUND) instanceof WebSocketSession wrapped) {
+            return wrapped;
+        }
+        return session;
+    }
+
+    /**
+     * Backpressure: if a receiver's queue is backed up, hold the sender's read
+     * loop here. That stops us reading from the sender's socket, so TCP and then
+     * the browser's bufferedAmount push back on the sender. Without it a fast
+     * uploader and a slow phone would grow the queue until the hard limit
+     * dropped the phone.
+     */
+    private void awaitCapacity(WebSocketSession target) {
+        if (!(target instanceof ConcurrentWebSocketSessionDecorator decorator)) {
+            return;
+        }
+        long deadline = System.nanoTime() + BACKPRESSURE_MAX_WAIT_NANOS;
+        while (decorator.getBufferSize() > sendSoftLimitBytes && System.nanoTime() < deadline) {
+            LockSupport.parkNanos(BACKPRESSURE_POLL_NANOS);
         }
     }
 
     private void sendQuiet(WebSocketSession session, Object message) {
         try {
-            session.sendMessage(new TextMessage(objectMapper.writeValueAsString(message)));
-        } catch (IOException e) {
-            // Best-effort: a broken pipe here just means the peer is already gone.
+            outbound(session).sendMessage(new TextMessage(objectMapper.writeValueAsString(message)));
+        } catch (IOException | RuntimeException e) {
+            // Best-effort: a broken pipe, or a receiver the wrapper cut off for
+            // falling too far behind, just means that peer is already gone.
         }
     }
 
     private void closeQuiet(WebSocketSession session) {
         try {
-            session.close(CloseStatus.NORMAL);
-        } catch (IOException e) {
+            outbound(session).close(CloseStatus.NORMAL);
+        } catch (IOException | RuntimeException e) {
             // Already gone.
         }
     }
 
     private void sendBinaryQuiet(WebSocketSession session, ChunkFrame frame) {
         try {
-            session.sendMessage(new BinaryMessage(frame.encode()));
-        } catch (IOException e) {
+            outbound(session).sendMessage(new BinaryMessage(frame.encode()));
+        } catch (IOException | RuntimeException e) {
             // Best-effort: a broken pipe here just means the peer is already gone.
         }
     }

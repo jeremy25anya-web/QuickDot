@@ -166,16 +166,31 @@ quickdot/
   the "never buffer the whole file" rule still holds since only that single
   ≤256 KB chunk is touched.
 - `relay.UploadRateLimiter` — sliding window scoped **per room** (spec §6:
-  ≤10 uploads/room/minute), unlike `TextRateLimiter` which is per connection.
+  ≤30 uploads/room/minute, ADR-0030), unlike `TextRateLimiter` which is per
+  connection. `Room.tryReserveBytes` adds a total-bytes budget per room
+  (`relay.room.max-bytes`, 1 GiB).
 - Flow: `file-start` validates (size, extension, concurrent-upload,
   room upload-rate, room item-cap) and either relays the start to other
   participants or sends an `error` to the sender and creates no transfer
   state. `file-chunk` re-validates cumulative size against both the declared
-  size and the hard 25 MB cap, sniffs only the first chunk, and relays
+  size and the hard 100 MB cap, sniffs only the first chunk, and relays
   straight through — no reassembly, no disk. `file-end` relays and frees the
-  upload slot. Any rejection mid-transfer removes the transfer server-side
-  and errors the sender; peers simply see the transfer stop (spec doesn't
-  define a cancel/abort broadcast, so none was added).
+  upload slot. Any rejection mid-transfer removes the transfer server-side,
+  errors the sender with the `transferId`, and sends peers `file-aborted` so
+  they drop the partial file (ADR-0029; the same happens if the sender
+  disconnects mid-file). A valid `file-start` is answered with
+  `file-accepted` to the uploader, who must not send chunks before it
+  (ADR-0030).
+- **Outbound writes are serialized (ADR-0029).** On join, each session is
+  wrapped in `ConcurrentWebSocketSessionDecorator` (15 s send-time limit,
+  8 MB buffer limit); that wrapper is what `SessionRegistry` holds and what
+  `QuickDotWebSocketHandler.outbound()` resolves for the raw session Spring
+  passes to callbacks. The keep-alive ping, text relay and chunk relay can
+  therefore never write to one socket at the same time. Before forwarding a
+  chunk the handler waits (`awaitCapacity`, ≤10 s) while a receiver's queue
+  is over the 2 MB soft limit, which stalls the sender's read loop so TCP
+  and the browser's `bufferedAmount` push back — end-to-end flow control
+  with no extra protocol messages.
 - `ws.WebSocketConfig` now also declares a `ServletServerContainerFactoryBean`
   sizing the container's max binary/text message buffers to fit one 256 KB
   chunk plus framing overhead (spec §5). This bean needs a real JSR-356
@@ -263,12 +278,16 @@ quickdot/
   `/r/:code` tab just reconnects, as a new participant; there's no session
   token in spec §5 to resume an old one, which matches "no accounts, no
   identity").
-- File send: chunks the `File` into 256 KB slices client-side (matching
-  `relay.file.chunk-size-bytes`), sends `file-start`, then one binary
-  `ChunkFrame` per slice, then `file-end`. File receive: buffers chunks by
-  `transferId` in memory only until `file-end`, then assembles one `Blob` —
-  never rendered progressively, since neither the spec nor the prototype
-  define a partial-transfer UI state.
+- File send (ADR-0030): each file is added to the feed as "queued" and sent
+  from a one-at-a-time queue. `file-start` is sent and the client waits for
+  `file-accepted` (10 s timeout) before streaming 256 KB `ChunkFrame` slices,
+  pausing while `socket.bufferedAmount` > 4 MB, then `file-end`. A
+  `RATE_LIMITED` refusal is retried every 4 s (up to 20 times); any other
+  refusal or abort fails just that file, shown on its own row. File receive:
+  the item appears at `file-start` with a progress bar; chunks are buffered by
+  `transferId` in memory only until `file-end`, then assembled into one
+  `Blob`. `file-aborted` removes the partial item. Malformed frames are
+  dropped (`ChunkFrameError`) rather than thrown out of `onmessage`.
 - Per-message ⋯ menu (copy/download/report; Report drafts a metadata-only
   `mailto:` to the abuse inbox via `core/report.ts`, ADR-0021) is positioned with CSS
   (`position:absolute` within the message bubble) rather than the

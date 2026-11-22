@@ -45,7 +45,9 @@ server.
 
 - **Rooms with a short code or link.** Codes use a 6-character alphabet with
   no look-alike characters (no `0/O`, `1/I/L`). Rooms hold up to 8 people.
-- **Text, links, images and files** up to 25 MB, relayed live. You can paste,
+- **Text, links, images and files** up to 100 MB each, relayed live. Send a
+  whole album at once: each file queues, shows its own progress, and fails on
+  its own. You can paste,
   drag and drop, or use the file picker.
 - **No identity.** Each participant gets a throwaway name (*Wobbly Otter*,
   *Electric Firefly*) for that room only.
@@ -64,7 +66,7 @@ server.
   Rooms live in a single in-memory map. Files stream through as 256 KB binary
   chunks and are never buffered whole or written to disk.
 - **The client is never trusted.** The server enforces every limit itself:
-  - a 25 MB file cap
+  - a 100 MB file cap and a 1 GiB per-room relay budget
   - blocked executable extensions
   - magic-byte MIME sniffing, which catches a renamed `.exe` while it streams
   - per-IP room-creation limits
@@ -78,7 +80,7 @@ server.
   truncated IP hash and the file's SHA-256, size and type. The SHA-256 is
   computed as a running digest while the file streams. Sentry scrubs
   exception messages on both the frontend and the backend.
-- **Every decision is written down.** There are [28 ADRs](docs/DECISIONS.md),
+- **Every decision is written down.** There are [30 ADRs](docs/DECISIONS.md),
   an [as-built architecture](docs/ARCHITECTURE.md) and the original
   [spec](SPEC.md) with its staged build plan.
 
@@ -119,13 +121,14 @@ but only to give faster feedback.
 
 | Rule | Limit |
 |---|---|
-| File size | 25 MB |
+| File size | 100 MB |
+| Bytes relayed per room | 1 GiB |
 | Participants per room | 8 |
 | Items per room | 200 |
 | Room lifetime | 30 min from creation |
 | Rooms per IP | 20 per hour, 5 open at once |
 | Text messages | 30 per connection per 10 s |
-| Uploads | 10 per room per minute |
+| Uploads | 30 per room per minute |
 
 ## Getting started
 

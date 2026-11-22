@@ -46,6 +46,18 @@ export interface FileEndMessage {
   transferId: string;
 }
 
+/** The server accepted our file-start; chunks may follow. */
+export interface FileAcceptedMessage {
+  type: 'file-accepted';
+  transferId: string;
+}
+
+/** A transfer stopped early (sender dropped, or the server refused a chunk): discard the partial file. */
+export interface FileAbortedMessage {
+  type: 'file-aborted';
+  transferId: string;
+}
+
 export interface PingMessage {
   type: 'ping';
 }
@@ -59,6 +71,8 @@ export interface ErrorMessage {
   type: 'error';
   code: string;
   message: string;
+  /** Set when the error is about one specific file transfer. */
+  transferId?: string | null;
 }
 
 export type ServerMessage =
@@ -68,6 +82,8 @@ export type ServerMessage =
   | IncomingTextMessage
   | FileStartMessage
   | FileEndMessage
+  | FileAcceptedMessage
+  | FileAbortedMessage
   | PingMessage
   | RoomEndedMessage
   | ErrorMessage;

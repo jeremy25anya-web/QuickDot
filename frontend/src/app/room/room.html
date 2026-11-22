@@ -150,9 +150,9 @@
       <div class="empty">
         <div class="big">Nothing here yet.</div>
         @if (isTouch) {
-          Paste anything, or tap the paperclip to add a file up to 25&nbsp;MB.
+          Paste anything, or tap the paperclip to add files up to 100&nbsp;MB each.
         } @else {
-          Drop files anywhere, or paste with Ctrl+V. Text, links, images, up to 25&nbsp;MB.
+          Drop files anywhere, or paste with Ctrl+V. Text, links, images, files up to 100&nbsp;MB each.
         }
       </div>
     }
@@ -175,20 +175,36 @@
 
         @if (item.kind === 'text') {
           <div class="txt" [innerHTML]="linkify(item.text ?? '')"></div>
-        } @else if (item.kind === 'image') {
+        } @else if (item.kind === 'image' && item.url) {
           <img [src]="item.url" [alt]="item.name || 'shared image'" />
         } @else {
-          <a class="file" [href]="item.url" [download]="item.name || 'file'">
+          <a class="file" [attr.href]="item.url ?? null" [download]="item.name || 'file'">
             <span class="fic" aria-hidden="true">{{ fileIconLabel(item.name || '') }}</span>
             <span class="fmeta">
               <span class="fname">{{ item.name || 'file' }}</span>
-              <span class="fsize">{{ formatSize(item.size || 0) }}<span class="tap"> · tap to save</span></span>
+              <span class="fsize">{{ formatSize(item.size || 0) }}@if (!item.transfer) {<span class="tap"> · tap to save</span>}</span>
             </span>
             <span class="dl" aria-hidden="true">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M6 11l6 6 6-6M5 21h14"/></svg>
               Download
             </span>
           </a>
+        }
+
+        @if (item.transfer; as t) {
+          <div class="tstate" [class.failed]="t.state === 'failed'">
+            <span class="tlabel">{{ transferLabel(t) }}</span>
+            @if (t.state === 'sending' || t.state === 'receiving') {
+              <span
+                class="tbar"
+                role="progressbar"
+                [attr.aria-label]="item.name || 'file'"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                [attr.aria-valuenow]="percent(t)"
+              ><span class="tfill" [style.width.%]="percent(t)"></span></span>
+            }
+          </div>
         }
 
         @if (menuFor() === item.id) {
@@ -212,7 +228,7 @@
 
   <div class="composer">
     <div class="box">
-      <button class="attach" type="button" aria-label="Attach files" title="Attach files (25 MB each)" [disabled]="room.connectionState() !== 'open'" (click)="fileInput.click()">
+      <button class="attach" type="button" aria-label="Attach files" title="Attach files (100 MB each)" [disabled]="room.connectionState() !== 'open'" (click)="fileInput.click()">
         <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
       </button>
       <textarea

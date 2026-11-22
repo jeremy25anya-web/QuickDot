@@ -761,6 +761,38 @@
   opacity: .72;
 }
 
+/* Per-file transfer status: queued / sending / receiving / failed. */
+.tstate {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  font-family: 'JetBrains Mono';
+  font-size: 11px;
+  color: var(--ink-faint);
+
+  &.failed {
+    color: var(--signal);
+  }
+}
+
+.tbar {
+  position: relative;
+  flex: 1;
+  min-width: 48px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+
+.tfill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: var(--ink);
+  transition: width .12s linear;
+}
+
 .dl {
   display: none;
   align-items: center;

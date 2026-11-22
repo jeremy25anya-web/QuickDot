@@ -29,15 +29,37 @@ export function encodeChunkFrame(transferId: string, sequence: number, payload: 
   return buffer;
 }
 
+/** A binary frame that doesn't match the wire format. Callers drop the frame; it must never escape as a RangeError. */
+export class ChunkFrameError extends Error {
+  constructor(reason: string) {
+    super(`Malformed chunk frame: ${reason}`);
+    this.name = 'ChunkFrameError';
+  }
+}
+
+const LENGTH_PREFIX_BYTES = 4;
+const SEQUENCE_BYTES = 8;
+/** Transfer ids are UUIDs; anything wildly longer is garbage, not a real frame. */
+const MAX_ID_BYTES = 256;
+
 export function decodeChunkFrame(buffer: ArrayBuffer): ChunkFrame {
+  if (!(buffer instanceof ArrayBuffer)) {
+    throw new ChunkFrameError('not a binary buffer');
+  }
+  if (buffer.byteLength < LENGTH_PREFIX_BYTES + SEQUENCE_BYTES) {
+    throw new ChunkFrameError(`${buffer.byteLength} bytes is too short for a header`);
+  }
   const view = new DataView(buffer);
   let offset = 0;
   const idLength = view.getUint32(offset);
-  offset += 4;
+  offset += LENGTH_PREFIX_BYTES;
+  if (idLength === 0 || idLength > MAX_ID_BYTES || offset + idLength + SEQUENCE_BYTES > buffer.byteLength) {
+    throw new ChunkFrameError(`transfer id length ${idLength} does not fit in ${buffer.byteLength} bytes`);
+  }
   const transferId = decoder.decode(new Uint8Array(buffer, offset, idLength));
   offset += idLength;
   const sequence = Number(view.getBigUint64(offset));
-  offset += 8;
+  offset += SEQUENCE_BYTES;
   const payload = new Uint8Array(buffer, offset);
   return { transferId, sequence, payload };
 }

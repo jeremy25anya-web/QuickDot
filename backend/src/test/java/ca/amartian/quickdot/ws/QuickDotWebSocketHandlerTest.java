@@ -60,7 +60,14 @@ class QuickDotWebSocketHandlerTest {
         return new QuickDotWebSocketHandler(roomRegistry, new FunNameGenerator(), sessionRegistry, textRateLimiter,
                 uploadRateLimiter, fileTransferRegistry, new BlockedExtensions(BLOCKED_EXTENSIONS_CSV),
                 new MimeSniffer(), new ObjectMapper(), new AuditLog(), new IpHasher("test-salt"),
-                maxItemsPerRoom, maxFileSizeBytes);
+                maxItemsPerRoom, maxFileSizeBytes, 1_073_741_824L, 15_000, 8_388_608, 2_097_152);
+    }
+
+    private QuickDotWebSocketHandler newHandlerWithRoomBudget(long maxRoomBytes) {
+        return new QuickDotWebSocketHandler(roomRegistry, new FunNameGenerator(), sessionRegistry,
+                new TextRateLimiter(CLOCK, 30, 10), new UploadRateLimiter(CLOCK, 10, 60), new FileTransferRegistry(),
+                new BlockedExtensions(BLOCKED_EXTENSIONS_CSV), new MimeSniffer(), new ObjectMapper(), new AuditLog(),
+                new IpHasher("test-salt"), 200, 104_857_600L, maxRoomBytes, 15_000, 8_388_608, 2_097_152);
     }
 
     private WebSocketSession mockSession(String roomCode) {
@@ -218,7 +225,12 @@ class QuickDotWebSocketHandlerTest {
         ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
         verify(other).sendMessage(captor.capture());
         assertThat(captor.getValue().getPayload()).contains("\"type\":\"file-start\"").contains("photo.png");
-        verify(sender, never()).sendMessage(any());
+
+        // The uploader is told the transfer was accepted, and only that.
+        ArgumentCaptor<TextMessage> senderCaptor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(sender).sendMessage(senderCaptor.capture());
+        assertThat(senderCaptor.getValue().getPayload())
+                .contains("\"type\":\"file-accepted\"").contains("\"transferId\":\"t1\"");
     }
 
     @Test
@@ -338,8 +350,13 @@ class QuickDotWebSocketHandlerTest {
 
         ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
         verify(sender).sendMessage(captor.capture());
-        assertThat(captor.getValue().getPayload()).contains("TYPE_BLOCKED");
-        verify(other, never()).sendMessage(any());
+        assertThat(captor.getValue().getPayload()).contains("TYPE_BLOCKED").contains("\"transferId\":\"t1\"");
+
+        // Peers never see the blocked bytes; they're just told to drop the transfer.
+        verify(other, never()).sendMessage(any(BinaryMessage.class));
+        ArgumentCaptor<TextMessage> peerCaptor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(other).sendMessage(peerCaptor.capture());
+        assertThat(peerCaptor.getValue().getPayload()).contains("\"type\":\"file-aborted\"");
     }
 
     @Test
@@ -362,7 +379,145 @@ class QuickDotWebSocketHandlerTest {
         clearInvocations(sender);
         handler.handleTextMessage(sender, new TextMessage(fileStartJson("t2", "note2.txt", 5)));
         ArgumentCaptor<TextMessage> secondCaptor = ArgumentCaptor.forClass(TextMessage.class);
-        verify(sender, never()).sendMessage(secondCaptor.capture());
+        verify(sender).sendMessage(secondCaptor.capture());
+        assertThat(secondCaptor.getValue().getPayload()).contains("file-accepted").doesNotContain("\"type\":\"error\"");
+    }
+
+    @Test
+    void rejectedFileStartNamesTheTransferSoTheUploaderCanFailJustThatFile() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = mockSession(room.code());
+        handler.afterConnectionEstablished(sender);
+        clearInvocations(sender);
+
+        handler.handleTextMessage(sender, new TextMessage(fileStartJson("album-7", "virus.exe", 10)));
+
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(sender).sendMessage(captor.capture());
+        assertThat(captor.getValue().getPayload()).contains("TYPE_BLOCKED").contains("\"transferId\":\"album-7\"");
+    }
+
+    @Test
+    void fileUpToOneHundredMegabytesIsAccepted() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = mockSession(room.code());
+        QuickDotWebSocketHandler h = newHandler(roomRegistry, sessionRegistry, new TextRateLimiter(CLOCK, 30, 10),
+                new UploadRateLimiter(CLOCK, 10, 60), new FileTransferRegistry(), 200, 104_857_600L);
+        h.afterConnectionEstablished(sender);
+        clearInvocations(sender);
+
+        h.handleTextMessage(sender, new TextMessage(fileStartJson("big", "album.zip", 104_857_600L)));
+
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(sender).sendMessage(captor.capture());
+        assertThat(captor.getValue().getPayload()).contains("file-accepted");
+    }
+
+    @Test
+    void roomByteBudgetStopsARoomFromRelayingWithoutLimit() throws Exception {
+        QuickDotWebSocketHandler budgeted = newHandlerWithRoomBudget(2_500);
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = mockSession(room.code());
+        budgeted.afterConnectionEstablished(sender);
+
+        budgeted.handleTextMessage(sender, new TextMessage(fileStartJson("t1", "a.txt", 1_000)));
+        budgeted.handleTextMessage(sender, new TextMessage("{\"type\":\"file-end\",\"transferId\":\"t1\"}"));
+        budgeted.handleTextMessage(sender, new TextMessage(fileStartJson("t2", "b.txt", 1_000)));
+        budgeted.handleTextMessage(sender, new TextMessage("{\"type\":\"file-end\",\"transferId\":\"t2\"}"));
+        clearInvocations(sender);
+
+        budgeted.handleTextMessage(sender, new TextMessage(fileStartJson("t3", "c.txt", 1_000)));
+
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(sender).sendMessage(captor.capture());
+        assertThat(captor.getValue().getPayload()).contains("ROOM_BYTES_LIMIT").contains("\"transferId\":\"t3\"");
+    }
+
+    @Test
+    void refusedFileGivesItsRoomBudgetAndItemSlotBack() throws Exception {
+        QuickDotWebSocketHandler budgeted = newHandlerWithRoomBudget(1_000);
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = mockSession(room.code());
+        budgeted.afterConnectionEstablished(sender);
+
+        budgeted.handleTextMessage(sender, new TextMessage(fileStartJson("t1", "a.txt", 600)));
+        // Same connection, upload already in progress -> rejected before any reservation is kept.
+        budgeted.handleTextMessage(sender, new TextMessage(fileStartJson("t2", "b.txt", 600)));
+
+        assertThat(room.bytesReserved()).isEqualTo(600);
+        assertThat(room.itemCount()).isEqualTo(1);
+    }
+
+    @Test
+    void senderDisconnectingMidFileTellsPeersToDropThePartialFile() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = mockSession(room.code());
+        handler.afterConnectionEstablished(sender);
+        WebSocketSession other = mockSession(room.code());
+        handler.afterConnectionEstablished(other);
+        handler.handleTextMessage(sender, new TextMessage(fileStartJson("t1", "song.mp3", 5_000)));
+        clearInvocations(other);
+
+        handler.afterConnectionClosed(sender, CloseStatus.GOING_AWAY);
+
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(other, org.mockito.Mockito.atLeastOnce()).sendMessage(captor.capture());
+        assertThat(captor.getAllValues()).anySatisfy(m ->
+                assertThat(m.getPayload()).contains("\"type\":\"file-aborted\"").contains("\"transferId\":\"t1\""));
+    }
+
+    /**
+     * The production bug: the 20s ping and a file relay hit the same socket from
+     * different threads and Tomcat threw IllegalStateException / emitted a
+     * mangled frame. A session that fails if two writes ever overlap proves
+     * every send now goes through the serializing wrapper.
+     */
+    @Test
+    void pingsAndFileRelayNeverWriteToOneSocketConcurrently() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = mockSession(room.code());
+        handler.afterConnectionEstablished(sender);
+
+        WebSocketSession receiver = mockSession(room.code());
+        java.util.concurrent.atomic.AtomicInteger writersInside = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger overlaps = new java.util.concurrent.atomic.AtomicInteger();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            if (writersInside.incrementAndGet() > 1) {
+                overlaps.incrementAndGet();
+            }
+            try {
+                Thread.sleep(1);
+            } finally {
+                writersInside.decrementAndGet();
+            }
+            return null;
+        }).when(receiver).sendMessage(any());
+        handler.afterConnectionEstablished(receiver);
+
+        handler.handleTextMessage(sender, new TextMessage(fileStartJson("t1", "big.bin", 5_000_000)));
+        KeepAliveScheduler keepAlive = new KeepAliveScheduler(sessionRegistry, new ObjectMapper(), 20);
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Future<?> relay = pool.submit(() -> {
+                byte[] chunk = new byte[512];
+                for (int seq = 0; seq < 150; seq++) {
+                    handler.handleBinaryMessage(sender, new BinaryMessage(new ChunkFrame("t1", seq, chunk).encode()));
+                }
+                return null;
+            });
+            java.util.concurrent.Future<?> pings = pool.submit(() -> {
+                for (int i = 0; i < 150; i++) {
+                    keepAlive.pingAll();
+                }
+            });
+            relay.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            pings.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(overlaps.get()).as("overlapping writes to one socket").isZero();
     }
 
     @Test
