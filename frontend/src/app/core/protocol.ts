@@ -11,6 +11,8 @@ export interface WelcomeMessage {
   you: ParticipantView;
   participants: ParticipantView[];
   expiresAt: string; // ISO instant
+  /** Time left by the server's clock. Absent from servers older than this field. */
+  remainingMs?: number;
 }
 
 export interface JoinedMessage {

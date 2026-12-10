@@ -43,9 +43,9 @@ except ImportError:
     SSL_CTX = ssl.create_default_context()
 
 CHUNK = 256 * 1024
-MAX_FILE = 25 * 1024 * 1024
+MAX_FILE = 100 * 1024 * 1024
 TEXT_LIMIT = 30  # per connection per 10 s
-UPLOAD_LIMIT = 10  # per room per minute
+UPLOAD_LIMIT = 30  # per room per minute
 MAX_PARTICIPANTS = 8
 
 
@@ -334,7 +334,7 @@ async def main():
     p.add_argument("--base", default="https://api.quickdot.amartian.ca")
     p.add_argument("--origin", default="https://quickdot.amartian.ca")
     p.add_argument("--load-rooms", type=int, default=3)
-    p.add_argument("--file-mb", type=int, default=25)
+    p.add_argument("--file-mb", type=int, default=100)
     p.add_argument("--skip-load", action="store_true")
     p.add_argument("--creation-limits", action="store_true",
                    help="also test per-IP room creation limits (uses up your IP's hourly quota)")
@@ -351,12 +351,12 @@ async def main():
         ("WebSocket origin check", check_bad_origin, room),
         ("max 8 participants", check_room_full, room),
         ("text flood throttled (30/10s)", check_text_flood, room),
-        ("declared size > 25 MB rejected", check_declared_too_large, room),
+        ("declared size > 100 MB rejected", check_declared_too_large, room),
         ("blocked extension (.exe)", check_blocked_extension, room),
         ("renamed .exe caught by MIME sniff", check_renamed_exe, room),
         ("bytes beyond declared size rejected", check_size_overflow, room),
         ("1 concurrent upload per connection", check_one_upload_per_connection, room),
-        ("uploads ≤ 10 per room per minute", check_upload_rate, room_b),
+        ("uploads ≤ 30 per room per minute", check_upload_rate, room_b),
     ]
     passed = True
     for name, fn, r in checks:

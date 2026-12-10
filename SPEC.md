@@ -134,7 +134,7 @@ joiner does not compute its own expiry, the server sends it.
 
 | Direction | type | Payload |
 |-----------|------|---------|
-| server→client | `welcome` | `{ you:{id,name}, participants:[{id,name}], expiresAt }` |
+| server→client | `welcome` | `{ you:{id,name}, participants:[{id,name}], expiresAt, remainingMs }` (count down from `remainingMs`, ADR-0031) |
 | server→client | `joined` | `{ id, name }` (someone else joined) |
 | server→client | `left` | `{ id }` |
 | client→server | `text` | `{ text }` |

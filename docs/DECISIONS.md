@@ -940,3 +940,24 @@ deploy and the frontend a Cloudflare Pages deploy, in that order, or old
 clients will not understand `file-accepted` (they ignore unknown types and
 send chunks immediately; the server accepts that, so ordering is safe in
 either direction).
+
+## ADR-0031: Count down from the server's time left; backend ships first
+
+**Date:** 2026-12-09 · **Status:** Accepted
+
+**Context:** The room countdown was server `expiresAt` minus the device
+clock, so a slow device clock showed more than 30 minutes. Separately,
+ADR-0030 said backend and frontend could ship in either order. That is wrong
+in one direction: the new client sends no bytes until `file-accepted`, which
+the old server never sends, so every file would time out.
+
+**Decision:** `welcome` carries `remainingMs`, computed by the server; the
+client adds it to its own clock. `expiresAt` stays for older clients. The
+backend is deployed **before** the frontend is pushed to `main` (Cloudflare
+deploys the frontend automatically on that push).
+
+**Load test (local, `-Xmx358m` like production, 2026-12-09):** all limit
+checks passed; 5 x 100 MB at once completed; 20 senders x 3 slow receivers
+(80 connections) completed 60/60 with heap peaking near 300 MB. Memory grows
+with slow receivers, not file size, so much beyond that is untested and
+would be close to the cap. Not yet measured on the Fly machine's CPU.

@@ -396,7 +396,10 @@ export class RoomService {
     this.you.set(message.you);
     this.participants.set(message.participants);
     message.participants.forEach((p) => this.assignSlot(p.id));
-    this.expiresAt.set(Date.parse(message.expiresAt));
+    // Anchor the deadline to this device's clock: a phone running 10 minutes slow would otherwise show 40.
+    this.expiresAt.set(
+      message.remainingMs === undefined ? Date.parse(message.expiresAt) : Date.now() + message.remainingMs
+    );
     this.connectionState.set('open');
   }
 

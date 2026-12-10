@@ -96,6 +96,7 @@ class QuickDotWebSocketHandlerTest {
         verify(session).sendMessage(captor.capture());
         String payload = captor.getValue().getPayload();
         assertThat(payload).contains("\"type\":\"welcome\"");
+        assertThat(payload).contains("\"remainingMs\":1800000");
         assertThat(payload).contains("\"participants\":[]");
         assertThat(room.participantCount()).isEqualTo(1);
     }

@@ -102,6 +102,21 @@ describe('RoomService file transfer', () => {
 
   const startOf = (name: string) => socket.controlMessages.filter((m) => m.type === 'file-start' && m['name'] === name);
 
+  it('counts down from the time the server says is left, whatever this device clock reads', () => {
+    const before = Date.now();
+    // The server's timestamp looks 40 minutes away to a device running 10 minutes slow.
+    socket.receive({
+      type: 'welcome',
+      you: { id: 'me', name: 'Brave Otter' },
+      participants: [],
+      expiresAt: new Date(before + 40 * 60_000).toISOString(),
+      remainingMs: 30 * 60_000
+    });
+
+    expect(service.expiresAt()! - before).toBeGreaterThanOrEqual(30 * 60_000);
+    expect(service.expiresAt()! - before).toBeLessThan(31 * 60_000);
+  });
+
   it('does not send any bytes until the server accepts the file', async () => {
     service.sendFile(makeFile('a.mp3', 1000));
     await flush();

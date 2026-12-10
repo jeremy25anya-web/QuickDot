@@ -148,7 +148,7 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
                 .toList();
 
         sendQuiet(session, WelcomeMessage.of(
-                new ParticipantView(participant.id(), participant.name()), others, room.expiresAt()));
+                new ParticipantView(participant.id(), participant.name()), others, room.expiresAt(), roomRegistry.remainingMillis(room)));
 
         broadcastToOthers(room, participant.id(), JoinedMessage.of(participant.id(), participant.name()));
     }

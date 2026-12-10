@@ -248,7 +248,7 @@
   </div>
 
   @if (dragging()) {
-    <div class="dropveil" aria-hidden="true"><span class="dd"></span>Drop to send<small>Up to 25 MB per file</small></div>
+    <div class="dropveil" aria-hidden="true"><span class="dd"></span>Drop to send<small>Up to 100 MB per file</small></div>
   }
   <input type="file" #fileInput multiple hidden (change)="onFileSelected($event)">
 </main>

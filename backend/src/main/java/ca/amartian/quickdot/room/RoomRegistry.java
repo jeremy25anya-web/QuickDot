@@ -67,6 +67,14 @@ public class RoomRegistry {
         return Optional.of(room);
     }
 
+    /**
+     * Time left on a room by the server's clock. Clients count down from this
+     * rather than comparing {@code expiresAt} with their own, possibly wrong, clock.
+     */
+    public long remainingMillis(Room room) {
+        return Math.max(0, Duration.between(clock.instant(), room.expiresAt()).toMillis());
+    }
+
     public Participant join(String code, String name, String ip) {
         Room room = findActiveRoom(code).orElseThrow(() -> new RoomNotFoundException(code));
         if (room.participantCount() >= maxParticipants) {

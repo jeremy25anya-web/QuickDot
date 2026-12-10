@@ -12,13 +12,14 @@ a record of what was asked and answered.
 
 ## Open
 
-- [ ] **Deploy ADR-0029/0030 (album + PDF fix), then verify with two real
-      devices.** Not deployed yet; only local tests have run. Deploy the
-      backend to Fly first, then the frontend to Cloudflare Pages (either
-      order is safe, see ADR-0030). Then: (1) laptop to laptop, send a PDF
-      and watch it arrive; (2) multi-select 15+ songs and confirm each shows
-      its own progress; (3) send one ~90 MB file; (4) watch Sentry for
-      QUICKDOT-API-1 / QUICKDOT-WEB-5 to stop recurring, then resolve them.
+- [ ] **Deploy ADR-0029 to 0031: backend first, then push `main`.** Needs
+      `flyctl auth login` (the saved login is gone), then
+      `flyctl deploy --ha=false --remote-only` from `backend/`. Do not push
+      `main` before that: the push deploys the frontend, which cannot send
+      files to the old backend (ADR-0031). Then verify on two real devices
+      and resolve QUICKDOT-API-1 / QUICKDOT-WEB-5 once they stop recurring.
+- [ ] **After expiry the server ignores sends** without replying or closing
+      the socket. Found in review, not fixed.
 - [ ] **Check Fly machine size for 100 MB files.** The relay doesn't buffer
       whole files, but each receiver can queue up to 8 MB and the sender's
       thread waits on slow receivers. If `fly.toml` is on the smallest
