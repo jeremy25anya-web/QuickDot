@@ -985,3 +985,27 @@ content, nothing logged), at most one entry per item. A retry counts against
 the room's byte, item and rate limits. A tab still running the previous build
 never confirms, so its sender sees "Not confirmed" until it is refreshed.
 Text messages are not covered.
+
+## ADR-0033: Keep a copy on the user's device so a reload loses nothing
+
+**Date:** 2026-12-10 · **Status:** Accepted
+
+**Context:** A reload (often a phone reclaiming memory) lost every item, so
+people had to send albums again and pay for the data twice. Having another
+participant re-send was rejected as wasteful.
+
+**Decision:** Each tab keeps its room's messages and files in IndexedDB
+(`core/room-cache.ts`). "Nothing is persisted" still holds for the server;
+this is the user's own device. The copy is restored only into the same room
+instance (same server expiry), is scoped to the tab, is deleted on leave or
+room end, and expired entries are purged when QuickDot next opens. Sends cut
+off by a reload resume once someone is there to receive them. A connection
+that closes without saying "leave" holds an empty room for 5 minutes instead
+of 30 seconds (`room.dropped-grace-seconds`).
+
+**Consequences:** If a tab is closed, not left, its copy stays on that device
+until QuickDot is opened again after the room expires. Private windows or full
+storage simply get no copy. After a reload a person has a new participant id,
+so a partly confirmed file's Retry may re-send to someone who already has it.
+Held rooms count toward the 5 open rooms per IP until reclaimed. The privacy
+policy must say that a copy is kept on the device before this ships.

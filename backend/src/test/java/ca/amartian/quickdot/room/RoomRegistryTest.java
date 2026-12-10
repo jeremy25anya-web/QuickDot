@@ -111,6 +111,21 @@ class RoomRegistryTest {
         assertThat(registry.size()).isEqualTo(1);
     }
 
+    @Test
+    void droppedConnectionHoldsAnEmptyRoomLongerThanADeliberateLeave() {
+        Room room = registry.createRoom();
+        Participant participant = registry.join(room.code(), "Nimble Otter", "203.0.113.5");
+        registry.drop(room.code(), participant.id());
+
+        clock.advance(Duration.ofMinutes(4));
+        registry.sweep();
+        assertThat(registry.size()).isEqualTo(1);
+
+        clock.advance(Duration.ofMinutes(2));
+        registry.sweep();
+        assertThat(registry.size()).isZero();
+    }
+
     /** Fixed-then-advanceable clock for deterministic TTL/sweep tests. */
     private static final class MutableClock extends Clock {
         private Instant now;

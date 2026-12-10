@@ -4,6 +4,7 @@ import { NavigationEnd, Router, RouterLink, RouterOutlet } from '@angular/router
 import { filter, map } from 'rxjs';
 import { NoticeService } from './core/notice.service';
 import { PreferencesService } from './core/preferences.service';
+import { RoomCache } from './core/room-cache';
 import { ToastService } from './core/toast.service';
 
 @Component({
@@ -36,6 +37,8 @@ export class App {
   private focusBeforeNotice: HTMLElement | null = null;
 
   constructor() {
+    // Clear out device copies of rooms that have since expired.
+    void inject(RoomCache).purgeExpired();
     // Move focus into the notice when it opens and give it back when it closes.
     effect(() => {
       const ok = this.noticeOk();

@@ -48,6 +48,8 @@ public final class Room {
 
     /** Set when the room drops to zero participants; cleared if someone rejoins. */
     private volatile Instant emptiedAt;
+    /** Keeps an empty room alive until then, for someone whose connection dropped to come back. */
+    private volatile Instant heldUntil = Instant.MIN;
 
     public Room(String code, Instant createdAt, Duration ttl) {
         this(code, createdAt, ttl, null);
@@ -105,6 +107,13 @@ public final class Room {
         }
     }
 
+    /** Someone vanished without leaving (reload, sleep, lost signal); hold the room for them. */
+    public void holdUntil(Instant until) {
+        if (until.isAfter(heldUntil)) {
+            heldUntil = until;
+        }
+    }
+
     public int participantCount() {
         return participants.size();
     }
@@ -115,7 +124,7 @@ public final class Room {
 
     public boolean isEmptyPastGrace(Instant now, Duration grace) {
         Instant snapshot = emptiedAt;
-        return snapshot != null && !now.isBefore(snapshot.plus(grace));
+        return snapshot != null && !now.isBefore(snapshot.plus(grace)) && !now.isBefore(heldUntil);
     }
 
     /**

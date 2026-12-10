@@ -23,6 +23,12 @@ participants in real time and held only briefly in server memory to complete
 delivery. They are **never written to disk** and are discarded when the room
 ends. We do not read, index, back up, or retain your content.
 
+**A copy on your own device.** So that reloading the page doesn't lose your
+room, your browser keeps a copy of the room's messages and files on your device.
+It is never sent to us. It is deleted when you leave the room; if you close the
+tab instead, it is deleted the next time you open QuickDot after the room has
+expired.
+
 **Technical and abuse-prevention data — retained briefly.** To operate the
 service and prevent misuse, we process:
 - **IP addresses** — used for rate-limiting and abuse prevention. Under Canadian

@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -23,13 +24,23 @@ public class RoomRegistry {
     private final Duration ttl;
     private final Duration emptyGrace;
     private final int maxParticipants;
+    private final Duration droppedGrace;
 
+    /** For tests: the dropped-connection grace at its default. */
+    public RoomRegistry(
+            RoomCodeGenerator codeGenerator, Clock clock, long ttlMinutes, long emptyGraceSeconds, int maxParticipants) {
+        this(codeGenerator, clock, ttlMinutes, emptyGraceSeconds, maxParticipants, 300);
+    }
+
+    @Autowired
     public RoomRegistry(
             RoomCodeGenerator codeGenerator,
             Clock clock,
             @Value("${room.ttl-minutes:30}") long ttlMinutes,
             @Value("${room.empty-grace-seconds:30}") long emptyGraceSeconds,
-            @Value("${room.max-participants:8}") int maxParticipants) {
+            @Value("${room.max-participants:8}") int maxParticipants,
+            @Value("${room.dropped-grace-seconds:300}") long droppedGraceSeconds) {
+        this.droppedGrace = Duration.ofSeconds(droppedGraceSeconds);
         this.codeGenerator = codeGenerator;
         this.clock = clock;
         this.ttl = Duration.ofMinutes(ttlMinutes);
@@ -89,6 +100,15 @@ public class RoomRegistry {
         Room room = rooms.get(code);
         if (room != null) {
             room.removeParticipant(participantId, clock.instant());
+        }
+    }
+
+    /** A connection closed without saying it was leaving. */
+    public void drop(String code, String participantId) {
+        Room room = rooms.get(code);
+        if (room != null) {
+            room.holdUntil(clock.instant().plus(droppedGrace));
+            leave(code, participantId);
         }
     }
 

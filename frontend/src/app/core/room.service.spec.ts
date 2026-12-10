@@ -3,6 +3,8 @@ import { vi } from 'vitest';
 
 import { decodeChunkFrame, encodeChunkFrame } from './chunk-frame';
 import { describeDelivery } from './delivery';
+import { FeedItem } from './feed-item';
+import { CacheRoom, CachedItem, RoomCache } from './room-cache';
 import { RoomService } from './room.service';
 
 /** Minimal stand-in for the browser WebSocket: records what was sent, lets a test push server messages. */
@@ -355,5 +357,91 @@ describe('RoomService file transfer', () => {
     service.sendFile(tooBig);
     expect(socket.sent).toHaveLength(0);
     expect(service.items()).toHaveLength(0);
+  });
+});
+
+/** Stands in for IndexedDB: what one page load saves, the next can read back. */
+class MemoryCache {
+  rows = new Map<string, CachedItem & { room: CacheRoom }>();
+
+  async save(room: CacheRoom, item: FeedItem, blob?: Blob): Promise<boolean> {
+    const { url: _url, ...stored } = item;
+    this.rows.set(item.id, { room, item: stored, blob: blob ?? this.rows.get(item.id)?.blob });
+    return true;
+  }
+  async remove(id: string): Promise<void> {
+    this.rows.delete(id);
+  }
+  async load(code: string, stamp: string): Promise<CachedItem[]> {
+    return [...this.rows.values()].filter((r) => r.room.code === code && r.room.stamp === stamp);
+  }
+  async clear(code: string): Promise<void> {
+    for (const [id, row] of this.rows) if (row.room.code === code) this.rows.delete(id);
+  }
+}
+
+describe('RoomService after a reload', () => {
+  const realWebSocket = globalThis.WebSocket;
+  const heron = { id: 'p1', name: 'Quiet Heron' };
+  const stamp = '2026-01-01T00:30:00Z';
+  let cache: MemoryCache;
+
+  beforeEach(() => {
+    cache = new MemoryCache();
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    URL.createObjectURL = () => 'blob:test';
+    URL.revokeObjectURL = () => undefined;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    globalThis.WebSocket = realWebSocket;
+  });
+
+  /** One page load: a fresh service joined to the room, sharing the device's cache. */
+  function load(expiresAt = stamp, participants = [heron]) {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({ providers: [{ provide: RoomCache, useValue: cache }] });
+    FakeWebSocket.instances = [];
+    const service = TestBed.inject(RoomService);
+    service.connect('ABC234');
+    const socket = FakeWebSocket.instances[0];
+    socket.receive({ type: 'welcome', you: { id: 'me', name: 'Brave Otter' }, participants, expiresAt, remainingMs: 60_000 });
+    return { service, socket };
+  }
+
+  it('brings back messages, but never into a different room with the same code', async () => {
+    load().socket.receive({ type: 'text', from: heron, id: 'm1', text: 'hello' });
+
+    const same = load();
+    await flush();
+    expect(same.service.items().map((i) => i.text)).toEqual(['hello']);
+
+    const other = load('2026-01-02T00:30:00Z');
+    await flush();
+    expect(other.service.items()).toHaveLength(0);
+  });
+
+  it('finishes a send the reload interrupted, once someone is there to get it', async () => {
+    load().service.sendFile(makeFile('album-1.wav', 100, 'audio/wav'));
+    await flush();
+
+    const after = load(stamp, []);
+    await flush();
+    expect(after.service.items()[0].name).toBe('album-1.wav');
+    expect(after.socket.controlMessages).toHaveLength(0);
+
+    after.socket.receive({ type: 'joined', ...heron });
+    await vi.waitFor(() => expect(after.socket.controlMessages.map((m) => m.type)).toEqual(['file-start']));
+  });
+
+  it('forgets the room when you leave it', async () => {
+    const { service, socket } = load();
+    socket.receive({ type: 'text', from: heron, id: 'm1', text: 'hello' });
+
+    service.leave();
+    await flush();
+
+    expect(cache.rows.size).toBe(0);
   });
 });

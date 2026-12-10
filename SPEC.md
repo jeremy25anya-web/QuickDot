@@ -185,7 +185,7 @@ trusted.** These are the "robust, not fragile" requirements.
 | Uploads | ≤ 30 per room per minute (was 10, ADR-0030); 1 concurrent upload per connection |
 | Room TTL | 30 min from creation (global, not per-joiner) |
 | Idle timeout | ping every 20s; drop after ~2 missed pongs |
-| Empty-room grace | reclaim 30s after last participant leaves |
+| Empty-room grace | reclaim 30s after the last participant leaves; held 5 min after a dropped connection or reload (ADR-0033) |
 
 ### Network hardening
 - **WebSocket origin check**: reject handshakes whose `Origin` is not

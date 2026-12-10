@@ -382,3 +382,10 @@ quickdot/
 `FileTransfer` holds the recipient set fixed at `file-start`; only they get its
 messages and bytes, so someone joining mid-upload gets nothing for that file.
 The client's rules for the status line live in `core/delivery.ts`.
+
+## Device copy (ADR-0033)
+
+`core/room-cache.ts` stores item metadata and blobs in IndexedDB, keyed by tab
+id (sessionStorage) and item id. `RoomService` saves as items settle, restores
+on the first `welcome`, and clears on `leave()`. The client closes with code
+1000 and reason `leave` when leaving on purpose; any other close holds the room.

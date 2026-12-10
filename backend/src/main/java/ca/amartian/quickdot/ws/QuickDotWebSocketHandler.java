@@ -441,7 +441,11 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
         }
         // A sender that vanishes mid-file would otherwise leave receivers holding a partial file forever.
         fileTransferRegistry.removeAllFrom(participantId).forEach(this::notifyAborted);
-        roomRegistry.leave(roomCode, participantId);
+        if (status.getCode() == CloseStatus.NORMAL.getCode() && "leave".equals(status.getReason())) {
+            roomRegistry.leave(roomCode, participantId);
+        } else {
+            roomRegistry.drop(roomCode, participantId);
+        }
         sessionRegistry.unregister(participantId);
         textRateLimiter.clear(participantId);
         roomRegistry.findActiveRoom(roomCode)

@@ -12,6 +12,8 @@ a record of what was asked and answered.
 
 ## Open
 
+- [x] **Privacy policy line for reload caching** (ADR-0033). Approved and
+      added 2026-12-10.
 - [ ] **Two-real-device check after the 2026-12-09 deploy.** Backend and
       frontend (ADR-0029 to 0031) are live. Send a PDF, a multi-select and
       one large file between two devices, then resolve QUICKDOT-API-1 /

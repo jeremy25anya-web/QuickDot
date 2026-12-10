@@ -32,6 +32,7 @@ import {
   ServerMessage,
   WelcomeMessage
 } from './protocol';
+import { CacheRoom, RoomCache } from './room-cache';
 import { ToastService } from './toast.service';
 
 export type ConnectionState = 'connecting' | 'open' | 'reconnecting' | 'closed';
@@ -69,6 +70,7 @@ function randomId(): string {
 @Injectable({ providedIn: 'root' })
 export class RoomService {
   private readonly toast = inject(ToastService);
+  private readonly cache = inject(RoomCache);
 
   readonly code = signal<string | null>(null);
   readonly you = signal<ParticipantView | null>(null);
@@ -109,6 +111,10 @@ export class RoomService {
   /** The files behind our own rows, kept so Retry can send them again. */
   private readonly outgoingFiles = new Map<string, File>();
   private readonly confirmTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private cacheRoom: CacheRoom | null = null;
+  private cacheFailureShown = false;
+  /** Sends a reload interrupted, waiting for someone to send them to. */
+  private interrupted: string[] = [];
 
   connect(code: string): void {
     this.reset();
@@ -119,6 +125,11 @@ export class RoomService {
   }
 
   leave(): void {
+    // Leaving is deliberate, so this device's copy goes too. A full room just means "try again".
+    const code = this.code();
+    if (code && this.fatalCode() !== 'ROOM_FULL') {
+      void this.cache.clear(code);
+    }
     this.intentionalClose = true;
     clearTimeout(this.reconnectTimer);
     this.reset();
@@ -167,6 +178,7 @@ export class RoomService {
       at: Date.now(),
       text: trimmed
     });
+    this.persist(this.items().at(-1)!.id);
     this.send({ type: 'text', text: trimmed });
   }
 
@@ -204,6 +216,7 @@ export class RoomService {
       transfer: { state: 'queued', progress: 0 }
     });
     this.outgoingFiles.set(transferId, file);
+    this.persist(transferId, file);
     return this.enqueue(file, transferId, transferId);
   }
 
@@ -331,6 +344,7 @@ export class RoomService {
         overdue: false
       }
     });
+    this.persist(itemId);
     clearTimeout(this.confirmTimers.get(itemId));
     this.confirmTimers.set(
       itemId,
@@ -344,6 +358,9 @@ export class RoomService {
         item.id === itemId && item.delivery ? { ...item, delivery: { ...item.delivery, ...change(item.delivery) } } : item
       )
     );
+    if (this.items().some((i) => i.id === itemId && i.delivery)) {
+      this.persist(itemId);
+    }
   }
 
   private itemSentAs(wireId: string): FeedItem | undefined {
@@ -435,6 +452,7 @@ export class RoomService {
     if (generation !== this.generation) return;
     const failed: TransferStatus = { state: 'failed', progress: 0, error: reason };
     this.patchItem(transferId, { transfer: failed });
+    this.persist(transferId);
     const item = this.items().find((i) => i.id === transferId);
     this.toast.show(`${item?.name ?? 'A file'} didn't send. ${reason}`, true);
   }
@@ -515,7 +533,8 @@ export class RoomService {
   }
 
   private handleWelcome(message: WelcomeMessage): void {
-    if (this.you()) {
+    const firstWelcome = !this.you();
+    if (!firstWelcome) {
       this.settleAfterReconnect();
     }
     this.reconnectAttempt = 0;
@@ -527,6 +546,10 @@ export class RoomService {
       message.remainingMs === undefined ? Date.parse(message.expiresAt) : Date.now() + message.remainingMs
     );
     this.connectionState.set('open');
+    this.cacheRoom = { code: this.code()!, stamp: message.expiresAt, expiresAt: this.expiresAt()! };
+    if (firstWelcome) {
+      void this.restore(this.cacheRoom, this.generation);
+    }
   }
 
   /** We're a new participant to the server now: nothing in flight on the old connection will finish. */
@@ -545,6 +568,60 @@ export class RoomService {
   private handleJoined(message: JoinedMessage): void {
     this.participants.update((current) => [...current, { id: message.id, name: message.name }]);
     this.assignSlot(message.id);
+    this.resumeInterrupted();
+  }
+
+  /** Brings back what this tab had before it reloaded. */
+  private async restore(room: CacheRoom, generation: number): Promise<void> {
+    const cached = await this.cache.load(room.code, room.stamp);
+    if (generation !== this.generation || cached.length === 0) return;
+    const known = new Set(this.items().map((i) => i.id));
+    const restored: FeedItem[] = [];
+    for (const { item, blob } of cached) {
+      if (known.has(item.id)) continue;
+      const copy: FeedItem = { ...item, url: blob ? URL.createObjectURL(blob) : undefined };
+      if (copy.outgoing && copy.kind !== 'text') {
+        if (blob) {
+          this.outgoingFiles.set(copy.id, new File([blob], copy.name ?? 'file', { type: copy.mime }));
+        }
+        if (copy.delivery) {
+          // We're a new participant now, so receipts for the old send can't reach us.
+          copy.delivery = { ...copy.delivery, overdue: true };
+        }
+        if (copy.transfer?.state === 'queued' && blob) {
+          this.interrupted.push(copy.id);
+        }
+      }
+      if (copy.senderId) this.assignSlot(copy.senderId);
+      restored.push(copy);
+    }
+    this.items.update((current) => [...restored, ...current]);
+    this.resumeInterrupted();
+  }
+
+  /**
+   * Finishes sends the reload cut off. They never completed, so nobody has a
+   * copy yet; wait until someone is here so they aren't sent to an empty room.
+   */
+  private resumeInterrupted(): void {
+    const me = this.you();
+    if (!me || this.participants().length === 0) return;
+    for (const id of this.interrupted.splice(0)) {
+      const file = this.outgoingFiles.get(id);
+      if (file) void this.enqueue(file, id, randomId());
+    }
+  }
+
+  private persist(itemId: string, blob?: Blob): void {
+    const item = this.items().find((i) => i.id === itemId);
+    if (!item || !this.cacheRoom) return;
+    // Stored as "queued" until it finishes, which is how a reload knows to send it again.
+    void this.cache.save(this.cacheRoom, item, blob).then((saved) => {
+      if (!saved && blob && !this.cacheFailureShown) {
+        this.cacheFailureShown = true;
+        this.toast.show("This device couldn't keep a backup copy, so a reload would lose files.", true);
+      }
+    });
   }
 
   private handleRoomEnded(message: RoomEndedMessage): void {
@@ -585,6 +662,7 @@ export class RoomService {
       at: Date.now(),
       text: message.text
     });
+    this.persist(message.id);
   }
 
   private handleFileStart(message: FileStartMessage): void {
@@ -658,6 +736,7 @@ export class RoomService {
     }
     const blob = new Blob(transfer.parts as BlobPart[], { type: transfer.mime });
     this.patchItem(message.transferId, { size: blob.size, url: URL.createObjectURL(blob), transfer: undefined, at: Date.now() });
+    this.persist(message.transferId, blob);
   }
 
   private handleFileAccepted(message: FileAcceptedMessage): void {
@@ -672,6 +751,7 @@ export class RoomService {
       return;
     }
     this.items.update((current) => current.filter((item) => item.id !== message.transferId));
+    void this.cache.remove(message.transferId);
     this.toast.show(`${transfer.name} from ${transfer.from.name} didn't finish sending.`, true);
   }
 
@@ -698,7 +778,8 @@ export class RoomService {
   private reset(): void {
     this.generation++;
     clearTimeout(this.reconnectTimer);
-    this.socket?.close();
+    // "leave" tells the server this was on purpose; a reload or a dropped link says nothing.
+    this.socket?.close(1000, 'leave');
     this.socket = null;
     this.code.set(null);
     this.you.set(null);
@@ -721,5 +802,8 @@ export class RoomService {
     this.outgoingFiles.clear();
     this.confirmTimers.forEach((timer) => clearTimeout(timer));
     this.confirmTimers.clear();
+    this.cacheRoom = null;
+    this.cacheFailureShown = false;
+    this.interrupted = [];
   }
 }
