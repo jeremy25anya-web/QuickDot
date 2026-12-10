@@ -207,6 +207,22 @@
           </div>
         }
 
+        @if (item.outgoing && item.kind !== 'text') {
+          @if (item.delivery && !item.transfer) {
+            @let d = deliveryView(item.delivery);
+            <div class="tstate" [class.failed]="d.tone === 'problem'" [class.ok]="d.tone === 'ok'" role="status">
+              <span class="tlabel">{{ d.label }}</span>
+              @if (d.canRetry) {
+                <button type="button" class="retry" (click)="retry(item)">Retry</button>
+              }
+            </div>
+          } @else if (item.transfer?.state === 'failed') {
+            <div class="tstate">
+              <button type="button" class="retry" (click)="retry(item)">Retry</button>
+            </div>
+          }
+        }
+
         @if (menuFor() === item.id) {
           <div
             class="menu"

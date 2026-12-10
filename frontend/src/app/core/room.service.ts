@@ -1,11 +1,13 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { environment } from '../../environments/environment';
 import { ChunkFrameError, decodeChunkFrame, encodeChunkFrame } from './chunk-frame';
+import { Delivery } from './delivery';
 import { FeedItem, TransferStatus } from './feed-item';
 import {
   ACCEPT_TIMEOUT_MS,
   BLOCKED_EXTENSIONS,
   CHUNK_SIZE_BYTES,
+  CONFIRM_TIMEOUT_MS,
   MAX_FILE_BYTES,
   RATE_LIMIT_MAX_RETRIES,
   RATE_LIMIT_RETRY_MS,
@@ -19,6 +21,8 @@ import {
   FileAbortedMessage,
   FileAcceptedMessage,
   FileEndMessage,
+  FileReceiptMessage,
+  FileRelayedMessage,
   FileStartMessage,
   IncomingTextMessage,
   JoinedMessage,
@@ -43,6 +47,9 @@ interface IncomingTransfer {
   size: number;
   received: number;
   parts: Uint8Array[];
+  /** The chunk we expect next; a jump means one went missing. */
+  nextSequence: number;
+  broken: boolean;
 }
 
 /** What the server said about a file-start: accepted, refused with a reason, or never answered. */
@@ -99,6 +106,9 @@ export class RoomService {
   private readonly acceptWaiters = new Map<string, (outcome: AcceptOutcome) => void>();
   /** Server errors that named a transfer, so a mid-stream upload notices it was cut off. */
   private readonly transferErrors = new Map<string, ErrorMessage>();
+  /** The files behind our own rows, kept so Retry can send them again. */
+  private readonly outgoingFiles = new Map<string, File>();
+  private readonly confirmTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   connect(code: string): void {
     this.reset();
@@ -193,9 +203,35 @@ export class RoomService {
       url: URL.createObjectURL(file),
       transfer: { state: 'queued', progress: 0 }
     });
+    this.outgoingFiles.set(transferId, file);
+    return this.enqueue(file, transferId, transferId);
+  }
+
+  /** Sends a file again, only to the people here who haven't confirmed getting it. */
+  retry(itemId: string): Promise<void> {
+    const item = this.items().find((i) => i.id === itemId);
+    const file = this.outgoingFiles.get(itemId);
+    const me = this.you();
+    if (!item || !file || !me || !this.isOpen() || item.transfer?.state === 'queued') {
+      return this.uploadQueue;
+    }
+    const previous = item.delivery;
+    const to = this.participants().filter((p) => !previous?.confirmed.includes(p.id));
+    if (to.length === 0) {
+      this.toast.show('No one else is here to receive it.', true);
+      return this.uploadQueue;
+    }
+    // The server ties a transfer id to the connection that first used it, so after a reconnect we need a new one.
+    const wireId = previous && previous.sentAs === me.id ? previous.wireId : randomId();
+    clearTimeout(this.confirmTimers.get(itemId));
+    this.patchItem(itemId, { transfer: { state: 'queued', progress: 0 } });
+    return this.enqueue(file, itemId, wireId, to);
+  }
+
+  private enqueue(file: File, itemId: string, wireId: string, to?: ParticipantView[]): Promise<void> {
     const generation = this.generation;
     this.uploadQueue = this.uploadQueue.then(() =>
-      generation === this.generation ? this.upload(file, transferId, generation) : undefined
+      generation === this.generation ? this.upload(file, itemId, wireId, generation, to) : undefined
     );
     return this.uploadQueue;
   }
@@ -206,27 +242,35 @@ export class RoomService {
   }
 
   /** Sends one file. Never throws: every outcome ends up on the file's own feed row. */
-  private async upload(file: File, transferId: string, generation: number): Promise<void> {
+  private async upload(
+    file: File,
+    itemId: string,
+    wireId: string,
+    generation: number,
+    to?: ParticipantView[]
+  ): Promise<void> {
     this.uploading.set(true);
     try {
       if (!(await this.waitForOpen(generation))) {
-        return this.failUpload(transferId, generation, 'Lost the connection before this could send.');
+        return this.failUpload(itemId, generation, 'Lost the connection before this could send.');
       }
-      const refused = await this.requestTransfer(file, transferId, generation);
+      const sentAs = this.you()?.id ?? '';
+      const expected = to ?? this.participants();
+      const refused = await this.requestTransfer(file, itemId, wireId, generation, to);
       if (refused) {
-        return this.failUpload(transferId, generation, refused);
+        return this.failUpload(itemId, generation, refused);
       }
-      const cutOff = await this.streamChunks(file, transferId, generation);
-      if (cutOff) {
-        return this.failUpload(transferId, generation, cutOff);
+      const cutOff = await this.streamChunks(file, itemId, wireId, generation);
+      if (cutOff || !this.isOpen()) {
+        return this.failUpload(itemId, generation, cutOff ?? 'The connection dropped while sending.');
       }
-      this.send({ type: 'file-end', transferId });
-      this.patchItem(transferId, { transfer: undefined });
+      this.send({ type: 'file-end', transferId: wireId });
+      this.awaitReceipts(itemId, wireId, sentAs, expected);
     } catch {
-      this.failUpload(transferId, generation, 'Something went wrong sending this file.');
+      this.failUpload(itemId, generation, 'Something went wrong sending this file.');
     } finally {
-      this.acceptWaiters.delete(transferId);
-      this.transferErrors.delete(transferId);
+      this.acceptWaiters.delete(wireId);
+      this.transferErrors.delete(wireId);
       if (generation === this.generation) {
         this.uploading.set(false);
       }
@@ -238,24 +282,92 @@ export class RoomService {
    * out. If the room is momentarily over its upload rate, waits and tries
    * again instead of dropping the file. Returns a reason string if refused.
    */
-  private async requestTransfer(file: File, transferId: string, generation: number): Promise<string | null> {
+  private async requestTransfer(
+    file: File,
+    itemId: string,
+    wireId: string,
+    generation: number,
+    to?: ParticipantView[]
+  ): Promise<string | null> {
     for (let attempt = 0; attempt <= RATE_LIMIT_MAX_RETRIES; attempt++) {
       if (generation !== this.generation) return 'Left the room.';
-      this.transferErrors.delete(transferId);
-      const verdict = this.awaitAccept(transferId);
-      this.send({ type: 'file-start', transferId, name: file.name, mime: file.type, size: file.size });
+      this.transferErrors.delete(wireId);
+      const verdict = this.awaitAccept(wireId);
+      this.send({
+        type: 'file-start',
+        transferId: wireId,
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        ...(to ? { to: to.map((p) => p.id) } : {})
+      });
       const outcome = await verdict;
       if (outcome.ok) {
-        this.patchItem(transferId, { transfer: { state: 'sending', progress: 0 } });
+        this.patchItem(itemId, { transfer: { state: 'sending', progress: 0 } });
         return null;
       }
       if (outcome.code !== 'RATE_LIMITED') {
         return outcome.message;
       }
-      this.patchItem(transferId, { transfer: { state: 'waiting', progress: 0 } });
+      this.patchItem(itemId, { transfer: { state: 'waiting', progress: 0 } });
       await sleep(RATE_LIMIT_RETRY_MS);
     }
     return 'The room stayed too busy to send this.';
+  }
+
+  /** Everything is on its way; now track who actually gets it. */
+  private awaitReceipts(itemId: string, wireId: string, sentAs: string, expected: ParticipantView[]): void {
+    const previous = this.items().find((i) => i.id === itemId)?.delivery;
+    // On a retry, people who already confirmed stay confirmed.
+    const done = previous?.expected.filter((p) => previous.confirmed.includes(p.id)) ?? [];
+    this.patchItem(itemId, {
+      transfer: undefined,
+      delivery: {
+        wireId,
+        sentAs,
+        expected: [...done, ...expected],
+        confirmed: done.map((p) => p.id),
+        failed: [],
+        overdue: false
+      }
+    });
+    clearTimeout(this.confirmTimers.get(itemId));
+    this.confirmTimers.set(
+      itemId,
+      setTimeout(() => this.patchDelivery(itemId, () => ({ overdue: true })), CONFIRM_TIMEOUT_MS)
+    );
+  }
+
+  private patchDelivery(itemId: string, change: (delivery: Delivery) => Partial<Delivery>): void {
+    this.items.update((current) =>
+      current.map((item) =>
+        item.id === itemId && item.delivery ? { ...item, delivery: { ...item.delivery, ...change(item.delivery) } } : item
+      )
+    );
+  }
+
+  private itemSentAs(wireId: string): FeedItem | undefined {
+    return this.items().find((i) => i.outgoing && i.delivery?.wireId === wireId);
+  }
+
+  private handleFileRelayed(message: FileRelayedMessage): void {
+    const item = this.itemSentAs(message.transferId);
+    if (!item) return;
+    // The server's list is the truth about who it was passed to.
+    this.patchDelivery(item.id, (d) => ({
+      expected: [...d.expected.filter((p) => d.confirmed.includes(p.id)), ...message.recipients]
+    }));
+  }
+
+  private handleFileReceipt(message: FileReceiptMessage): void {
+    const item = this.itemSentAs(message.transferId);
+    if (!item) return;
+    const id = message.by.id;
+    this.patchDelivery(item.id, (d) => ({
+      expected: d.expected.some((p) => p.id === id) ? d.expected : [...d.expected, message.by],
+      confirmed: message.ok ? [...d.confirmed, id] : d.confirmed,
+      failed: message.ok ? d.failed.filter((f) => f !== id) : [...d.failed, id]
+    }));
   }
 
   private awaitAccept(transferId: string): Promise<AcceptOutcome> {
@@ -273,7 +385,12 @@ export class RoomService {
   }
 
   /** Streams the file with backpressure. Returns a reason string if it was cut off. */
-  private async streamChunks(file: File, transferId: string, generation: number): Promise<string | null> {
+  private async streamChunks(
+    file: File,
+    itemId: string,
+    transferId: string,
+    generation: number
+  ): Promise<string | null> {
     let sequence = 0;
     for (let offset = 0; offset < file.size; offset += CHUNK_SIZE_BYTES) {
       const socket = this.socket;
@@ -295,7 +412,7 @@ export class RoomService {
       const buffer = new Uint8Array(await slice.arrayBuffer());
       socket.send(encodeChunkFrame(transferId, sequence, buffer));
       sequence++;
-      this.patchItem(transferId, {
+      this.patchItem(itemId, {
         transfer: { state: 'sending', progress: Math.min(1, (offset + buffer.length) / Math.max(1, file.size)) }
       });
     }
@@ -373,6 +490,12 @@ export class RoomService {
       case 'file-end':
         this.handleFileEnd(message);
         break;
+      case 'file-relayed':
+        this.handleFileRelayed(message);
+        break;
+      case 'file-receipt':
+        this.handleFileReceipt(message);
+        break;
       case 'file-accepted':
         this.handleFileAccepted(message);
         break;
@@ -392,6 +515,9 @@ export class RoomService {
   }
 
   private handleWelcome(message: WelcomeMessage): void {
+    if (this.you()) {
+      this.settleAfterReconnect();
+    }
     this.reconnectAttempt = 0;
     this.you.set(message.you);
     this.participants.set(message.participants);
@@ -401,6 +527,19 @@ export class RoomService {
       message.remainingMs === undefined ? Date.parse(message.expiresAt) : Date.now() + message.remainingMs
     );
     this.connectionState.set('open');
+  }
+
+  /** We're a new participant to the server now: nothing in flight on the old connection will finish. */
+  private settleAfterReconnect(): void {
+    for (const id of this.incomingTransfers.keys()) {
+      this.patchItem(id, {
+        transfer: { state: 'failed', progress: 0, error: 'The connection dropped before this finished arriving.' }
+      });
+    }
+    this.incomingTransfers.clear();
+    for (const item of this.items()) {
+      this.patchDelivery(item.id, () => ({ overdue: true }));
+    }
   }
 
   private handleJoined(message: JoinedMessage): void {
@@ -427,6 +566,13 @@ export class RoomService {
 
   private handleLeft(message: LeftMessage): void {
     this.participants.update((current) => current.filter((p) => p.id !== message.id));
+    for (const item of this.items()) {
+      this.patchDelivery(item.id, (d) =>
+        d.expected.some((p) => p.id === message.id) && !d.confirmed.includes(message.id)
+          ? { failed: [...d.failed, message.id] }
+          : {}
+      );
+    }
   }
 
   private handleIncomingText(message: IncomingTextMessage): void {
@@ -442,16 +588,23 @@ export class RoomService {
   }
 
   private handleFileStart(message: FileStartMessage): void {
+    const existing = this.items().find((i) => i.id === message.transferId);
+    // A retry reuses the id and replaces that row; anything else with a taken id is ignored.
+    if (existing && (existing.outgoing || existing.senderId !== message.from.id)) {
+      return;
+    }
     this.incomingTransfers.set(message.transferId, {
       from: message.from,
       name: message.name,
       mime: message.mime,
       size: message.size,
       received: 0,
-      parts: []
+      parts: [],
+      nextSequence: 0,
+      broken: false
     });
     // Show it straight away with a progress bar, so a big file isn't invisible until the last byte.
-    this.appendItem({
+    const item: FeedItem = {
       id: message.transferId,
       kind: message.mime.startsWith('image/') ? 'image' : 'file',
       outgoing: false,
@@ -462,7 +615,15 @@ export class RoomService {
       mime: message.mime,
       size: message.size,
       transfer: { state: 'receiving', progress: 0 }
-    });
+    };
+    if (!existing) {
+      this.appendItem(item);
+      return;
+    }
+    if (existing.url) {
+      URL.revokeObjectURL(existing.url);
+    }
+    this.items.update((current) => current.map((i) => (i.id === item.id ? item : i)));
   }
 
   private handleChunk(buffer: ArrayBuffer): void {
@@ -471,6 +632,8 @@ export class RoomService {
     if (!transfer) {
       return;
     }
+    transfer.broken ||= frame.sequence !== transfer.nextSequence;
+    transfer.nextSequence = frame.sequence + 1;
     transfer.parts.push(frame.payload);
     transfer.received += frame.payload.length;
     this.patchItem(frame.transferId, {
@@ -478,10 +641,19 @@ export class RoomService {
     });
   }
 
+  /** Checks the whole file arrived, then tells the sender either way. */
   private handleFileEnd(message: FileEndMessage): void {
     const transfer = this.incomingTransfers.get(message.transferId);
     this.incomingTransfers.delete(message.transferId);
     if (!transfer) {
+      return;
+    }
+    const ok = !transfer.broken && transfer.received === transfer.size;
+    this.send({ type: 'file-received', transferId: message.transferId, ok });
+    if (!ok) {
+      this.patchItem(message.transferId, {
+        transfer: { state: 'failed', progress: 0, error: `Didn't arrive in full. ${transfer.from.name} can retry.` }
+      });
       return;
     }
     const blob = new Blob(transfer.parts as BlobPart[], { type: transfer.mime });
@@ -546,5 +718,8 @@ export class RoomService {
     this.incomingTransfers.clear();
     this.acceptWaiters.clear();
     this.transferErrors.clear();
+    this.outgoingFiles.clear();
+    this.confirmTimers.forEach((timer) => clearTimeout(timer));
+    this.confirmTimers.clear();
   }
 }

@@ -375,3 +375,10 @@ quickdot/
   `quickdot.jeremy25anya.workers.dev`.
 - See `docs/DEPLOY.md` for the exact one-time setup steps (account-linked,
   must be run by the account owner).
+
+## Delivery receipts (ADR-0032)
+
+`Room` keeps, per transfer id, who sent it and who still owes a receipt.
+`FileTransfer` holds the recipient set fixed at `file-start`; only they get its
+messages and bytes, so someone joining mid-upload gets nothing for that file.
+The client's rules for the status line live in `core/delivery.ts`.

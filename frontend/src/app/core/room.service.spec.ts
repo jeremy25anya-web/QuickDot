@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
 
 import { decodeChunkFrame, encodeChunkFrame } from './chunk-frame';
+import { describeDelivery } from './delivery';
 import { RoomService } from './room.service';
 
 /** Minimal stand-in for the browser WebSocket: records what was sent, lets a test push server messages. */
@@ -131,6 +132,84 @@ describe('RoomService file transfer', () => {
     expect(socket.binaryFrames).toHaveLength(1);
     expect(decodeChunkFrame(socket.binaryFrames[0]).transferId).toBe(transferId);
     expect(service.items()[0].transfer).toBeUndefined();
+  });
+
+  const heron = { id: 'p1', name: 'Quiet Heron' };
+
+  /** Sends a small file and plays the server's side up to file-end. Returns the transfer id. */
+  async function sendAndRelay(name = 'doc.pdf'): Promise<string> {
+    service.sendFile(makeFile(name, 100, 'application/pdf'));
+    await flush();
+    const id = startOf(name).at(-1)!['transferId'] as string;
+    socket.receive({ type: 'file-accepted', transferId: id });
+    await vi.waitFor(() => expect(socket.controlMessages.at(-1)?.type).toBe('file-end'));
+    socket.receive({ type: 'file-relayed', transferId: id, recipients: [heron] });
+    return id;
+  }
+
+  const view = () => describeDelivery(service.items()[0].delivery!, service.participants());
+
+  it('only says Delivered once the receiver confirms', async () => {
+    const id = await sendAndRelay();
+    expect(view()).toMatchObject({ tone: 'pending', canRetry: false });
+
+    socket.receive({ type: 'file-receipt', transferId: id, by: heron, ok: true });
+
+    expect(view()).toEqual({ label: 'Delivered to Quiet Heron', tone: 'ok', canRetry: false });
+  });
+
+  it('offers a retry to just the person who got a broken file', async () => {
+    socket.receive({ type: 'joined', id: 'p2', name: 'Amber Fox' });
+    const id = await sendAndRelay();
+    socket.receive({ type: 'file-receipt', transferId: id, by: { id: 'p2', name: 'Amber Fox' }, ok: true });
+    socket.receive({ type: 'file-receipt', transferId: id, by: heron, ok: false });
+    expect(view()).toEqual({ label: "Didn't reach Quiet Heron", tone: 'problem', canRetry: true });
+
+    service.retry(service.items()[0].id);
+    await flush();
+
+    expect(startOf('doc.pdf').at(-1)).toMatchObject({ transferId: id, to: ['p1'] });
+  });
+
+  it('flags a file nobody confirmed, and still accepts a late receipt', async () => {
+    vi.useFakeTimers();
+    service.sendFile(makeFile('slow.pdf', 100, 'application/pdf'));
+    await vi.advanceTimersByTimeAsync(0);
+    const id = startOf('slow.pdf')[0]['transferId'] as string;
+    socket.receive({ type: 'file-accepted', transferId: id });
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.waitFor(() => expect(service.items()[0].delivery).toBeDefined());
+
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(view().label).toBe('Not confirmed by Quiet Heron');
+
+    socket.receive({ type: 'file-receipt', transferId: id, by: heron, ok: true });
+    expect(view().tone).toBe('ok');
+  });
+
+  it('treats a receiver who leaves before confirming as missed', async () => {
+    await sendAndRelay();
+    socket.receive({ type: 'left', id: 'p1' });
+    expect(view()).toEqual({ label: "Didn't reach Quiet Heron", tone: 'problem', canRetry: false });
+  });
+
+  it('reports a file with a missing piece instead of offering it for download', () => {
+    socket.receive({ type: 'file-start', from: heron, transferId: 'in-3', name: 'a.pdf', mime: 'application/pdf', size: 10 });
+    socket.receiveBinary(encodeChunkFrame('in-3', 1, new Uint8Array(5)));
+    socket.receive({ type: 'file-end', from: heron, transferId: 'in-3' });
+
+    expect(service.items()[0].transfer?.state).toBe('failed');
+    expect(service.items()[0].url).toBeUndefined();
+    expect(socket.controlMessages.at(-1)).toEqual({ type: 'file-received', transferId: 'in-3', ok: false });
+
+    // The retry replaces the broken row rather than adding a second one.
+    socket.receive({ type: 'file-start', from: heron, transferId: 'in-3', name: 'a.pdf', mime: 'application/pdf', size: 5 });
+    socket.receiveBinary(encodeChunkFrame('in-3', 0, new Uint8Array(5)));
+    socket.receive({ type: 'file-end', from: heron, transferId: 'in-3' });
+
+    expect(service.items()).toHaveLength(1);
+    expect(service.items()[0].url).toBe('blob:test');
+    expect(socket.controlMessages.at(-1)).toEqual({ type: 'file-received', transferId: 'in-3', ok: true });
   });
 
   it('fails only the refused file and still sends the rest of an album', async () => {

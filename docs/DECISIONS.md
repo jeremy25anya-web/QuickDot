@@ -961,3 +961,27 @@ checks passed; 5 x 100 MB at once completed; 20 senders x 3 slow receivers
 (80 connections) completed 60/60 with heap peaking near 300 MB. Memory grows
 with slow receivers, not file size, so much beyond that is untested and
 would be close to the cap. Not yet measured on the Fly machine's CPU.
+
+## ADR-0032: Delivery receipts and targeted retry
+
+**Date:** 2026-12-10 · **Status:** Accepted
+
+**Context:** "Sent" only meant the uploader had finished. A file could fail to
+reach someone with nobody knowing, and a receiver did not check that it had
+every chunk.
+
+**Decision:** A receiver checks size and chunk order at `file-end` and replies
+`file-received {ok}`. The server forwards it to the uploader only, once per
+recipient, and only from someone the file was actually sent to. The uploader
+shows Delivered, "Didn't reach X" or, after 60 s of silence, "Not confirmed",
+with **Retry**, which re-sends only to people present who haven't confirmed
+(`file-start.to`). A retry reuses the transfer id so the receiver's row is
+replaced; the server refuses a transfer id that another participant used.
+Files are tracked per participant id, so after either side reconnects the
+older send can no longer be confirmed and is offered for retry.
+
+**Consequences:** The room holds transfer and participant ids in memory (no
+content, nothing logged), at most one entry per item. A retry counts against
+the room's byte, item and rate limits. A tab still running the previous build
+never confirms, so its sender sees "Not confirmed" until it is refreshed.
+Text messages are not covered.

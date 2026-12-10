@@ -13,6 +13,7 @@ import {
 } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
+import { Delivery, DeliveryView, describeDelivery } from '../core/delivery';
 import { FeedItem, TransferStatus } from '../core/feed-item';
 import { clearHostToken, hostTokenFor } from '../core/host-token';
 import { fileExtension, formatSize } from '../core/limits';
@@ -401,6 +402,14 @@ export class Room implements OnInit, OnDestroy {
 
   fileIconLabel(name: string): string {
     return (fileExtension(name) || 'FILE').slice(0, 4).toUpperCase();
+  }
+
+  deliveryView(delivery: Delivery): DeliveryView {
+    return describeDelivery(delivery, this.room.participants());
+  }
+
+  retry(item: FeedItem): void {
+    this.room.retry(item.id);
   }
 
   percent(transfer: TransferStatus): number {

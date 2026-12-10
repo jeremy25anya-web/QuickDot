@@ -54,6 +54,21 @@ export interface FileAcceptedMessage {
   transferId: string;
 }
 
+/** The file was passed on in full; these people's receipts are expected. */
+export interface FileRelayedMessage {
+  type: 'file-relayed';
+  transferId: string;
+  recipients: ParticipantView[];
+}
+
+/** One recipient's verdict on a file we sent. */
+export interface FileReceiptMessage {
+  type: 'file-receipt';
+  transferId: string;
+  by: ParticipantView;
+  ok: boolean;
+}
+
 /** A transfer stopped early (sender dropped, or the server refused a chunk): discard the partial file. */
 export interface FileAbortedMessage {
   type: 'file-aborted';
@@ -79,6 +94,8 @@ export interface ErrorMessage {
 
 export type ServerMessage =
   | WelcomeMessage
+  | FileRelayedMessage
+  | FileReceiptMessage
   | JoinedMessage
   | LeftMessage
   | IncomingTextMessage

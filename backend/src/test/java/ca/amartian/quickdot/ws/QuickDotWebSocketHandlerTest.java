@@ -384,6 +384,96 @@ class QuickDotWebSocketHandlerTest {
         assertThat(secondCaptor.getValue().getPayload()).contains("file-accepted").doesNotContain("\"type\":\"error\"");
     }
 
+    private java.util.List<String> textsTo(WebSocketSession session) throws Exception {
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(session, org.mockito.Mockito.atLeast(0)).sendMessage(captor.capture());
+        return captor.getAllValues().stream().map(TextMessage::getPayload).toList();
+    }
+
+    private String idOf(WebSocketSession session) {
+        return (String) session.getAttributes().get(QuickDotWebSocketHandler.ATTR_PARTICIPANT_ID);
+    }
+
+    private WebSocketSession joined(Room room) throws Exception {
+        WebSocketSession session = mockSession(room.code());
+        handler.afterConnectionEstablished(session);
+        return session;
+    }
+
+    private void sendWholeFile(WebSocketSession sender, String startJson, String transferId) throws Exception {
+        handler.handleTextMessage(sender, new TextMessage(startJson));
+        handler.handleTextMessage(sender, new TextMessage("{\"type\":\"file-end\",\"transferId\":\"" + transferId + "\"}"));
+    }
+
+    private void receipt(WebSocketSession from, String transferId, boolean ok) throws Exception {
+        handler.handleTextMessage(from, new TextMessage(
+                "{\"type\":\"file-received\",\"transferId\":\"" + transferId + "\",\"ok\":" + ok + "}"));
+    }
+
+    @Test
+    void receiptReachesOnlyTheUploaderAndOnlyOnce() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = joined(room);
+        WebSocketSession receiver = joined(room);
+        WebSocketSession bystander = joined(room);
+        sendWholeFile(sender, fileStartJson("t1", "a.pdf", 5), "t1");
+        assertThat(textsTo(sender)).anyMatch(m -> m.contains("file-relayed") && m.contains(idOf(receiver)));
+        clearInvocations(sender, receiver, bystander);
+
+        receipt(receiver, "t1", true);
+        receipt(receiver, "t1", true);
+
+        assertThat(textsTo(sender)).singleElement().asString()
+                .contains("file-receipt").contains(idOf(receiver)).contains("\"ok\":true");
+        assertThat(textsTo(bystander)).isEmpty();
+    }
+
+    @Test
+    void receiptsFromNonRecipientsAreIgnored() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = joined(room);
+        joined(room);
+        sendWholeFile(sender, fileStartJson("t1", "a.pdf", 5), "t1");
+        WebSocketSession late = joined(room);
+        clearInvocations(sender);
+
+        receipt(late, "t1", true);
+        receipt(sender, "t1", true);
+
+        assertThat(textsTo(sender)).isEmpty();
+    }
+
+    @Test
+    void retryGoesOnlyToTheNamedRecipient() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = joined(room);
+        WebSocketSession missed = joined(room);
+        WebSocketSession fine = joined(room);
+        sendWholeFile(sender, fileStartJson("t1", "a.pdf", 5), "t1");
+        clearInvocations(sender, missed, fine);
+
+        String retry = fileStartJson("t1", "a.pdf", 5).replace("}", ",\"to\":[\"" + idOf(missed) + "\"]}");
+        sendWholeFile(sender, retry, "t1");
+
+        assertThat(textsTo(missed)).anyMatch(m -> m.contains("file-start")).anyMatch(m -> m.contains("file-end"));
+        assertThat(textsTo(fine)).isEmpty();
+    }
+
+    @Test
+    void anotherParticipantCannotReuseSomeoneElsesTransferId() throws Exception {
+        Room room = roomRegistry.createRoom();
+        WebSocketSession sender = joined(room);
+        WebSocketSession intruder = joined(room);
+        WebSocketSession receiver = joined(room);
+        sendWholeFile(sender, fileStartJson("t1", "a.pdf", 5), "t1");
+        clearInvocations(intruder, receiver);
+
+        handler.handleTextMessage(intruder, new TextMessage(fileStartJson("t1", "evil.pdf", 5)));
+
+        assertThat(textsTo(intruder)).anyMatch(m -> m.contains("TRANSFER_ID_IN_USE"));
+        assertThat(textsTo(receiver)).isEmpty();
+    }
+
     @Test
     void rejectedFileStartNamesTheTransferSoTheUploaderCanFailJustThatFile() throws Exception {
         Room room = roomRegistry.createRoom();

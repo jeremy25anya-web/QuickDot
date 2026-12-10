@@ -8,6 +8,8 @@ export const CHUNK_SIZE_BYTES = 256 * 1024;
 export const UPLOAD_BUFFER_HIGH_WATER_BYTES = 4 * 1024 * 1024;
 /** How long to wait for the server to accept a file-start before failing that file. */
 export const ACCEPT_TIMEOUT_MS = 10_000;
+/** How long after sending before a missing receipt is flagged. A late receipt still counts. */
+export const CONFIRM_TIMEOUT_MS = 60_000;
 /** The room's upload rate limit is a sliding window; wait this long between retries when it says "slow down". */
 export const RATE_LIMIT_RETRY_MS = 4_000;
 export const RATE_LIMIT_MAX_RETRIES = 20;

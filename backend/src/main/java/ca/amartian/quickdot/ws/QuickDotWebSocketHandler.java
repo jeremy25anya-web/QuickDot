@@ -17,6 +17,8 @@ import ca.amartian.quickdot.ws.protocol.ErrorMessage;
 import ca.amartian.quickdot.ws.protocol.FileAbortedMessage;
 import ca.amartian.quickdot.ws.protocol.FileAcceptedMessage;
 import ca.amartian.quickdot.ws.protocol.FileEndMessage;
+import ca.amartian.quickdot.ws.protocol.FileReceiptMessage;
+import ca.amartian.quickdot.ws.protocol.FileRelayedMessage;
 import ca.amartian.quickdot.ws.protocol.FileStartMessage;
 import ca.amartian.quickdot.ws.protocol.JoinedMessage;
 import ca.amartian.quickdot.ws.protocol.LeftMessage;
@@ -29,8 +31,10 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.LockSupport;
+import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.BinaryMessage;
@@ -166,6 +170,7 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
             case "text" -> handleText(session, participantId, node);
             case "file-start" -> handleFileStart(session, participantId, node);
             case "file-end" -> handleFileEnd(session, participantId, node);
+            case "file-received" -> handleFileReceived(session, participantId, node);
             case "end-room" -> handleEndRoom(session, participantId, node);
             default -> {
                 // Unknown type — ignore.
@@ -235,6 +240,19 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
             rejectFile(session, transferId, "UPLOAD_IN_PROGRESS", "Finish your current upload first");
             return;
         }
+        // "to" narrows a retry to the people who missed the file; without it, everyone else gets it.
+        Set<String> recipients = room.participants().stream()
+                .map(Participant::id)
+                .filter(id -> !id.equals(participantId))
+                .collect(Collectors.toSet());
+        JsonNode to = node.path("to");
+        if (to.isArray()) {
+            recipients.retainAll(to.valueStream().map(id -> id.asString("")).collect(Collectors.toSet()));
+            if (recipients.isEmpty()) {
+                rejectFile(session, transferId, "NO_RECIPIENTS", "No one is left to send this to");
+                return;
+            }
+        }
         if (!room.tryReserveBytes(declaredSize, maxRoomBytes)) {
             rejectFile(session, transferId, "ROOM_BYTES_LIMIT", "This room has shared as much as it can");
             return;
@@ -252,8 +270,10 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
 
         Participant sender = findParticipant(room, participantId);
         String mime = node.path("mime").asString("");
-        if (sender == null || !fileTransferRegistry.start(
-                new FileTransfer(transferId, room.code(), participantId, name, mime, declaredSize))) {
+        FileTransfer transfer = new FileTransfer(
+                transferId, room.code(), participantId, name, mime, declaredSize, recipients);
+        if (sender == null || !room.claimDelivery(transferId, participantId, recipients)
+                || !fileTransferRegistry.start(transfer)) {
             room.releaseBytes(declaredSize);
             room.releaseItem();
             if (sender != null) {
@@ -263,7 +283,7 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
         }
 
         sendQuiet(session, FileAcceptedMessage.of(transferId));
-        broadcastToOthers(room, participantId, FileStartMessage.of(
+        sendToRecipients(room, transfer, FileStartMessage.of(
                 new ParticipantView(sender.id(), sender.name()), transferId, name, mime, declaredSize));
     }
 
@@ -311,7 +331,7 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
         }
 
         roomRegistry.findActiveRoom(transfer.roomCode())
-                .ifPresent(room -> broadcastBinaryToOthers(room, participantId, frame));
+                .ifPresent(room -> relayChunk(room, transfer, frame));
     }
 
     private void handleFileEnd(WebSocketSession session, String participantId, JsonNode node) {
@@ -331,10 +351,32 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
             if (sender != null) {
                 auditLog.fileRelayed(room.code(), ipHasher.hash(sender.ip()),
                         transfer.digestHex(), transfer.bytesReceived(), transfer.mime());
-                broadcastToOthers(room, participantId,
+                // Before the file-end goes out, so the uploader always hears this ahead of any receipt.
+                sendQuiet(session, FileRelayedMessage.of(transferId, room.participants().stream()
+                        .filter(p -> transfer.recipientIds().contains(p.id()))
+                        .map(p -> new ParticipantView(p.id(), p.name()))
+                        .toList()));
+                sendToRecipients(room, transfer,
                         FileEndMessage.of(new ParticipantView(sender.id(), sender.name()), transferId));
             }
         });
+    }
+
+    /** Forwards a recipient's "got it" (or "it arrived broken") to whoever sent the file. */
+    private void handleFileReceived(WebSocketSession session, String participantId, JsonNode node) {
+        String transferId = node.path("transferId").asString("");
+        Room room = activeRoomOrNull(session);
+        if (room == null || fileTransferRegistry.find(transferId).isPresent()) {
+            return;
+        }
+        Participant recipient = findParticipant(room, participantId);
+        if (recipient == null) {
+            return;
+        }
+        room.takeReceipt(transferId, participantId)
+                .flatMap(sessionRegistry::find)
+                .ifPresent(sender -> sendQuiet(sender, FileReceiptMessage.of(transferId,
+                        new ParticipantView(recipient.id(), recipient.name()), node.path("ok").asBoolean(false))));
     }
 
     /**
@@ -375,7 +417,7 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
     /** Tells the other participants to discard the half-received file. */
     private void notifyAborted(FileTransfer transfer) {
         roomRegistry.findActiveRoom(transfer.roomCode()).ifPresent(room ->
-                broadcastToOthers(room, transfer.senderId(), FileAbortedMessage.of(transfer.transferId())));
+                sendToRecipients(room, transfer, FileAbortedMessage.of(transfer.transferId())));
     }
 
     private Room activeRoomOrNull(WebSocketSession session) {
@@ -415,9 +457,17 @@ public class QuickDotWebSocketHandler extends AbstractWebSocketHandler {
         }
     }
 
-    private void broadcastBinaryToOthers(Room room, String excludeParticipantId, ChunkFrame frame) {
+    private void sendToRecipients(Room room, FileTransfer transfer, Object message) {
         for (Participant participant : room.participants()) {
-            if (participant.id().equals(excludeParticipantId)) {
+            if (transfer.recipientIds().contains(participant.id())) {
+                sessionRegistry.find(participant.id()).ifPresent(session -> sendQuiet(session, message));
+            }
+        }
+    }
+
+    private void relayChunk(Room room, FileTransfer transfer, ChunkFrame frame) {
+        for (Participant participant : room.participants()) {
+            if (!transfer.recipientIds().contains(participant.id())) {
                 continue;
             }
             sessionRegistry.find(participant.id()).ifPresent(session -> {

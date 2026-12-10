@@ -8,6 +8,8 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -34,6 +36,15 @@ public final class Room {
      * right to end the room for everyone; never broadcast.
      */
     private final String hostToken;
+
+    /**
+     * Who sent each transfer id and who still owes a receipt for it. Ids only,
+     * no content; gone with the room, and bounded by the room's item cap.
+     */
+    private final Map<String, Delivery> deliveries = new ConcurrentHashMap<>();
+
+    private record Delivery(String senderId, Set<String> awaiting) {
+    }
 
     /** Set when the room drops to zero participants; cleared if someone rejoins. */
     private volatile Instant emptiedAt;
@@ -105,6 +116,31 @@ public final class Room {
     public boolean isEmptyPastGrace(Instant now, Duration grace) {
         Instant snapshot = emptiedAt;
         return snapshot != null && !now.isBefore(snapshot.plus(grace));
+    }
+
+    /**
+     * Records a send (or a retry) of {@code transferId}. Refuses if someone
+     * else already used that id, so one participant can't overwrite another's
+     * file in everyone's feed.
+     */
+    public boolean claimDelivery(String transferId, String senderId, Set<String> recipientIds) {
+        Set<String> awaiting = ConcurrentHashMap.newKeySet();
+        awaiting.addAll(recipientIds);
+        return deliveries.compute(transferId, (id, current) ->
+                current == null || current.senderId().equals(senderId) ? new Delivery(senderId, awaiting) : current)
+                .senderId().equals(senderId);
+    }
+
+    /**
+     * Takes one recipient's receipt and returns who to forward it to. Empty if
+     * they weren't a recipient or already reported.
+     */
+    public Optional<String> takeReceipt(String transferId, String recipientId) {
+        Delivery delivery = deliveries.get(transferId);
+        if (delivery == null || !delivery.awaiting().remove(recipientId)) {
+            return Optional.empty();
+        }
+        return Optional.of(delivery.senderId());
     }
 
     public int itemCount() {

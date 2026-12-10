@@ -3,6 +3,7 @@ package ca.amartian.quickdot.relay;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -19,6 +20,8 @@ public final class FileTransfer {
     private final String name;
     private final String mime;
     private final long declaredSize;
+    /** Participants who were told about this file; only they get its bytes. */
+    private final Set<String> recipientIds;
 
     private final AtomicLong bytesReceived = new AtomicLong();
     private final AtomicLong lastSequence = new AtomicLong(-1);
@@ -26,6 +29,12 @@ public final class FileTransfer {
     private final MessageDigest digest = newSha256();
 
     public FileTransfer(String transferId, String roomCode, String senderId, String name, String mime, long declaredSize) {
+        this(transferId, roomCode, senderId, name, mime, declaredSize, Set.of());
+    }
+
+    public FileTransfer(String transferId, String roomCode, String senderId, String name, String mime, long declaredSize,
+            Set<String> recipientIds) {
+        this.recipientIds = Set.copyOf(recipientIds);
         this.transferId = transferId;
         this.roomCode = roomCode;
         this.senderId = senderId;
@@ -64,6 +73,10 @@ public final class FileTransfer {
 
     public long declaredSize() {
         return declaredSize;
+    }
+
+    public Set<String> recipientIds() {
+        return recipientIds;
     }
 
     public long bytesReceived() {

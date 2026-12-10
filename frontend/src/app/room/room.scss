@@ -776,6 +776,35 @@
   }
 }
 
+.tstate.ok {
+  color: var(--ok);
+}
+
+/* In bubbles your items are the inverse of the page, so status needs its own tones there. */
+.room:not(.ledger) .item.out .tstate {
+  color: var(--out-ink);
+
+  &.ok {
+    color: var(--out-ok);
+  }
+
+  &.failed {
+    color: var(--out-link);
+  }
+}
+
+.retry {
+  flex: none;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  background: none;
+  color: inherit;
+  font: 600 11px 'JetBrains Mono';
+  cursor: pointer;
+}
+
 .tbar {
   position: relative;
   flex: 1;

@@ -139,12 +139,15 @@ joiner does not compute its own expiry, the server sends it.
 | server→client | `left` | `{ id }` |
 | client→server | `text` | `{ text }` |
 | server→client | `text` | `{ from:{id,name}, id, text }` |
-| client→server | `file-start` | `{ transferId, name, mime, size }` |
+| client→server | `file-start` | `{ transferId, name, mime, size, to? }` — `to` limits a retry to those participant ids |
 | client→server | `file-chunk` | binary frame, prefixed/framed with `transferId` + sequence |
 | client→server | `file-end` | `{ transferId }` |
 | server→client | `file-*` | relayed equivalents carrying `from` |
 | server→client | `file-accepted` | `{ transferId }` — uploader only; send no chunks before it (ADR-0030) |
 | server→client | `file-aborted` | `{ transferId }` — peers discard the partial file (ADR-0029) |
+| server→client | `file-relayed` | `{ transferId, recipients:[{id,name}] }` — uploader only, before any receipt (ADR-0032) |
+| client→server | `file-received` | `{ transferId, ok }` — after `file-end`; `ok:false` if the file is incomplete |
+| server→client | `file-receipt` | `{ transferId, by:{id,name}, ok }` — uploader only |
 | both | `ping` / `pong` | keepalive |
 | server→client | `error` | `{ code, message }` (e.g. `FILE_TOO_LARGE`, `TYPE_BLOCKED`, `RATE_LIMITED`) |
 
