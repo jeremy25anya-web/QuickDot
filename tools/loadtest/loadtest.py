@@ -66,7 +66,10 @@ class Ctx:
 
     async def join(self, code: str, origin: str | None = None):
         tls = SSL_CTX if self.ws_base.startswith("wss://") else None
-        ws = await connect(f"{self.ws_base}/ws/{code}", origin=origin or self.origin, max_size=2 * CHUNK, ssl=tls)
+        # Browsers never send their own keepalive pings. Leaving the library's on makes a
+        # saturated test link look like a server failure.
+        ws = await connect(f"{self.ws_base}/ws/{code}", origin=origin or self.origin, max_size=2 * CHUNK, ssl=tls,
+                           ping_interval=None)
         first = json.loads(await asyncio.wait_for(ws.recv(), 10))
         return ws, first
 
@@ -275,6 +278,16 @@ async def load_room(ctx, code: str, file_mb: int) -> dict:
         await sender.send(json.dumps({"type": "file-end", "transferId": tid}))
         return time.monotonic() - t
 
+    async def answer_pings():
+        # The sender must pong like a browser does, or the server drops it after ~40 s.
+        try:
+            async for msg in sender:
+                if json.loads(msg).get("type") == "ping":
+                    await sender.send(json.dumps({"type": "pong"}))
+        except ConnectionClosed:
+            pass
+
+    pong_task = asyncio.create_task(answer_pings())
     try:
         recv_task = asyncio.create_task(receive())
         elapsed = await send()
@@ -284,6 +297,7 @@ async def load_room(ctx, code: str, file_mb: int) -> dict:
     except Exception as e:  # noqa: BLE001
         return {"room": code, "error": f"{type(e).__name__}: {e}"}
     finally:
+        pong_task.cancel()
         await sender.close()
         await receiver.close()
 

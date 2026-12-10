@@ -12,19 +12,15 @@ a record of what was asked and answered.
 
 ## Open
 
-- [ ] **Deploy ADR-0029 to 0031: backend first, then push `main`.** Needs
-      `flyctl auth login` (the saved login is gone), then
-      `flyctl deploy --ha=false --remote-only` from `backend/`. Do not push
-      `main` before that: the push deploys the frontend, which cannot send
-      files to the old backend (ADR-0031). Then verify on two real devices
-      and resolve QUICKDOT-API-1 / QUICKDOT-WEB-5 once they stop recurring.
+- [ ] **Two-real-device check after the 2026-12-09 deploy.** Backend and
+      frontend (ADR-0029 to 0031) are live. Send a PDF, a multi-select and
+      one large file between two devices, then resolve QUICKDOT-API-1 /
+      QUICKDOT-WEB-5 in Sentry if they stay quiet.
 - [ ] **After expiry the server ignores sends** without replying or closing
       the socket. Found in review, not fixed.
-- [ ] **Check Fly machine size for 100 MB files.** The relay doesn't buffer
-      whole files, but each receiver can queue up to 8 MB and the sender's
-      thread waits on slow receivers. If `fly.toml` is on the smallest
-      shared machine, run `tools/loadtest/loadtest.py` with larger files
-      before announcing the 100 MB limit.
+- [x] **Fly machine size for 100 MB files.** Live load test passed
+      2026-12-09: 3 x 100 MB at once, all complete, on shared-cpu-1x 512MB.
+      Heavier concurrency was only tested locally (ADR-0031).
 - [ ] **Update the lawyer-reviewed legal copy.** `legal/TERMS-OF-SERVICE.md`
       (line 38) and its rendered page still say files are capped at 25 MB.
       Changed in code to 100 MB (ADR-0030); left untouched because the
