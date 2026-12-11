@@ -14,6 +14,9 @@ a record of what was asked and answered.
 
 - [x] **Privacy policy line for reload caching** (ADR-0033). Approved and
       added 2026-12-10.
+- [ ] Select mode (ADR-0034) needs a try on a real phone: press and hold,
+      dragging the circles, and several downloads in a row (iPhone Safari
+      especially). Only tested in a desktop browser.
 - [ ] **Two-real-device check after the 2026-12-09 deploy.** Backend and
       frontend (ADR-0029 to 0031) are live. Send a PDF, a multi-select and
       one large file between two devices, then resolve QUICKDOT-API-1 /

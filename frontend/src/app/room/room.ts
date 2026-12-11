@@ -22,6 +22,8 @@ import { Layout, PreferencesService, ThemePref } from '../core/preferences.servi
 import { ParticipantView } from '../core/protocol';
 import { ABUSE_EMAIL, reportMailto } from '../core/report';
 import { RoomService } from '../core/room.service';
+import { Brush, isSelectable, paintRange, step } from '../core/selection';
+import { buildZip } from '../core/zip';
 import { ToastService } from '../core/toast.service';
 
 type MenuAction = { label: string; run: () => void };
@@ -31,12 +33,18 @@ const LEAVE_ARM_MS = 3000;
 const FLASH_MS = 1400;
 /** Space a ⋯ menu needs below its trigger: three actions plus padding. */
 const MENU_ROOM = 140;
+/** How long a press has to be held to start selecting. */
+const HOLD_MS = 420;
+/** A press that drifts further than this is a scroll, not a hold. */
+const HOLD_SLOP_PX = 8;
+/** Browsers drop downloads that start on top of each other. */
+const DOWNLOAD_GAP_MS = 400;
 
 @Component({
   selector: 'app-room',
   imports: [NgTemplateOutlet],
   templateUrl: './room.html',
-  styleUrl: './room.scss'
+  styleUrls: ['./room.scss', './select.scss']
 })
 export class Room implements OnInit, OnDestroy {
   private readonly route = inject(ActivatedRoute);
@@ -78,6 +86,32 @@ export class Room implements OnInit, OnDestroy {
   private knownParticipants = new Map<string, string>();
   private knownYouId: string | null = null;
   private dragDepth = 0;
+
+  // ------------------------------------------------------------ select mode
+
+  protected readonly selecting = signal(false);
+  protected readonly selected = signal<ReadonlySet<string>>(new Set());
+  protected readonly cursor = signal<string | null>(null);
+  protected readonly brush = signal<Brush>('select');
+  protected readonly zip = signal(false);
+  protected readonly saving = signal(false);
+  protected readonly brushOptions: [Brush, string][] = [['select', 'Select'], ['move', 'Move'], ['deselect', 'Deselect']];
+  protected readonly isSelectable = isSelectable;
+
+  private readonly selectableIds = computed(() => this.room.items().filter(isSelectable).map((i) => i.id));
+  protected readonly picked = computed(() => {
+    const selected = this.selected();
+    return this.room.items().filter((i) => selected.has(i.id) && isSelectable(i));
+  });
+  protected readonly pickedSize = computed(() => formatSize(this.picked().reduce((sum, i) => sum + (i.size ?? 0), 0)));
+  protected readonly allPicked = computed(() => this.picked().length === this.selectableIds().length);
+
+  private press: { x: number; y: number; timer: ReturnType<typeof setTimeout> } | null = null;
+  private drag: { from: string; before: ReadonlySet<string>; y: number; moved: boolean; scroller: ReturnType<typeof setInterval> } | null = null;
+  /** Set while a hold or drag is finishing, so its click doesn't also act. */
+  private swallowClick = false;
+  private lastPointer = '';
+  private destroyed = false;
 
   private tickHandle: ReturnType<typeof setInterval> | undefined;
   private leaveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -155,11 +189,24 @@ export class Room implements OnInit, OnDestroy {
         this.leaveWith(`${by} ended the room. Everything's gone.`);
       }
     });
-    // Keep the newest item in view.
+    effect(() => {
+      if (this.selectableIds().length === 0) {
+        untracked(() => this.exitSelect());
+      }
+    });
+    // Capture phase: a click must be stopped before it reaches a download link.
+    effect((onCleanup) => {
+      const feed = this.feedEl()?.nativeElement;
+      if (!feed) return;
+      const listener = (event: MouseEvent) => this.onFeedClick(event);
+      feed.addEventListener('click', listener, true);
+      onCleanup(() => feed.removeEventListener('click', listener, true));
+    });
+    // Keep the newest item in view, unless that would move what's being picked.
     effect(() => {
       this.room.items().length;
       const feed = untracked(() => this.feedEl())?.nativeElement;
-      if (feed) {
+      if (feed && !untracked(() => this.selecting())) {
         setTimeout(() => (feed.scrollTop = feed.scrollHeight));
       }
     });
@@ -176,6 +223,9 @@ export class Room implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.cancelPress();
+    this.endDrag();
     clearInterval(this.tickHandle);
     clearTimeout(this.leaveTimer);
     clearTimeout(this.flashTimer);
@@ -548,6 +598,9 @@ export class Room implements OnInit, OnDestroy {
     } else {
       actions.push({ label: 'Download', run: () => this.downloadItem(item) });
     }
+    if (isSelectable(item)) {
+      actions.push({ label: 'Select', run: () => this.enterSelect(item.id) });
+    }
     actions.push({ label: 'Report', run: () => this.reportItem(item) });
     return actions;
   }
@@ -604,10 +657,223 @@ export class Room implements OnInit, OnDestroy {
     if (!item.url) return;
     const a = document.createElement('a');
     a.href = item.url;
-    a.download = item.name ?? (item.kind === 'image' ? 'quickdot-image.png' : 'quickdot-file');
+    a.download = this.fileName(item);
     document.body.appendChild(a);
     a.click();
     a.remove();
+  }
+
+  private fileName(item: FeedItem): string {
+    return item.name ?? (item.kind === 'image' ? 'quickdot-image.png' : 'quickdot-file');
+  }
+
+  // ------------------------------------------------------------ select mode
+
+  enterSelect(id: string): void {
+    this.closeMenu(false);
+    this.disarmLeave();
+    this.brush.set('select');
+    this.selected.set(new Set([id]));
+    this.cursor.set(id);
+    this.selecting.set(true);
+    // So the arrow keys work straight away.
+    setTimeout(() => this.feedEl()?.nativeElement.focus({ preventScroll: true }));
+  }
+
+  exitSelect(): void {
+    this.endDrag();
+    this.selecting.set(false);
+    this.selected.set(new Set());
+    this.cursor.set(null);
+  }
+
+  toggleSelected(id: string): void {
+    const next = new Set(this.selected());
+    if (!next.delete(id)) next.add(id);
+    this.selected.set(next);
+    this.cursor.set(id);
+  }
+
+  toggleAll(): void {
+    this.selected.set(new Set(this.allPicked() ? [] : this.selectableIds()));
+  }
+
+  moveCursor(direction: 1 | -1, shift = false): void {
+    const brush = shift && this.brush() === 'move' ? 'select' : this.brush();
+    const result = step(this.selectableIds(), this.selected(), this.cursor(), direction, brush);
+    if (!result) return;
+    this.selected.set(result.selected);
+    this.cursor.set(result.cursor);
+    this.lineFor(result.cursor)?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  private lineFor(id: string): HTMLElement | undefined {
+    return this.pickLines().find((line) => line.dataset['pick'] === id);
+  }
+
+  private pickLines(): HTMLElement[] {
+    return Array.from(this.host.nativeElement.querySelectorAll<HTMLElement>('[data-pick]'));
+  }
+
+  private onFeedClick(event: MouseEvent): void {
+    const id = (event.target as HTMLElement).closest<HTMLElement>('[data-pick]')?.dataset['pick'];
+    const modified = event.ctrlKey || event.metaKey || event.shiftKey;
+    const onControl = !!(event.target as HTMLElement).closest('.dots, .menu, .retry');
+    const entering = !this.selecting() && !!id && modified && !onControl;
+    if (!this.swallowClick && !this.selecting() && !entering) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    if (this.swallowClick) {
+      this.swallowClick = false;
+    } else if (entering) {
+      this.enterSelect(id!);
+    } else if (id && event.shiftKey) {
+      this.selected.set(paintRange(this.selectableIds(), this.selected(), this.cursor() ?? id, id, 'select'));
+      this.cursor.set(id);
+    } else if (id) {
+      this.toggleSelected(id);
+    }
+  }
+
+  onItemPointerDown(item: FeedItem, event: PointerEvent): void {
+    this.lastPointer = event.pointerType;
+    if (this.selecting() || !isSelectable(item) || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest('.dots, .menu, .retry')) return;
+    this.cancelPress();
+    const timer = setTimeout(() => {
+      this.press = null;
+      this.swallowClick = true;
+      this.enterSelect(item.id);
+      navigator.vibrate?.(10);
+    }, HOLD_MS);
+    this.press = { x: event.clientX, y: event.clientY, timer };
+  }
+
+  /** A long press on a phone would otherwise also open the browser's own menu. */
+  onItemContextMenu(item: FeedItem, event: Event): void {
+    if (isSelectable(item) && (this.selecting() || this.lastPointer === 'touch')) {
+      event.preventDefault();
+    }
+  }
+
+  /** Dragging down the circles paints with the current brush. */
+  onPickPointerDown(id: string, event: PointerEvent): void {
+    if (this.brush() === 'move' || event.button !== 0) return;
+    event.preventDefault();
+    this.endDrag();
+    const scroller = setInterval(() => this.autoScroll(), 30);
+    this.drag = { from: id, before: this.selected(), y: event.clientY, moved: false, scroller };
+  }
+
+  @HostListener('document:pointermove', ['$event'])
+  onPointerMove(event: PointerEvent): void {
+    if (this.press && Math.hypot(event.clientX - this.press.x, event.clientY - this.press.y) > HOLD_SLOP_PX) {
+      this.cancelPress();
+    }
+    if (this.drag) {
+      this.drag.y = event.clientY;
+      this.paintTo(event.clientY);
+    }
+  }
+
+  @HostListener('document:pointerup')
+  @HostListener('document:pointercancel')
+  onPointerEnd(): void {
+    this.cancelPress();
+    // A drag that went nowhere is a tap, and its click does the toggling.
+    if (this.drag?.moved) this.swallowClick = true;
+    this.endDrag();
+    // The click, if there is one, fires before this runs.
+    if (this.swallowClick) setTimeout(() => (this.swallowClick = false));
+  }
+
+  private paintTo(y: number): void {
+    const drag = this.drag;
+    if (!drag) return;
+    const line = this.pickLines().find((l) => {
+      const box = l.getBoundingClientRect();
+      return y >= box.top && y <= box.bottom;
+    });
+    const to = line?.dataset['pick'];
+    if (!to || (!drag.moved && to === drag.from)) return;
+    drag.moved = true;
+    this.selected.set(paintRange(this.selectableIds(), drag.before, drag.from, to, this.brush()));
+    this.cursor.set(to);
+  }
+
+  /** Holding a drag near the top or bottom of the list scrolls it. */
+  private autoScroll(): void {
+    const feed = this.feedEl()?.nativeElement;
+    if (!feed || !this.drag) return;
+    const box = feed.getBoundingClientRect();
+    const by = this.drag.y < box.top + 40 ? -10 : this.drag.y > box.bottom - 40 ? 10 : 0;
+    if (by) {
+      feed.scrollTop += by;
+      this.paintTo(this.drag.y);
+    }
+  }
+
+  private cancelPress(): void {
+    clearTimeout(this.press?.timer);
+    this.press = null;
+  }
+
+  private endDrag(): void {
+    clearInterval(this.drag?.scroller);
+    this.drag = null;
+  }
+
+  @HostListener('document:keydown', ['$event'])
+  onSelectKeys(event: KeyboardEvent): void {
+    if (!this.selecting() || this.menuFor() !== null || this.roomMenuOpen()) return;
+    const target = event.target as HTMLElement;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      this.moveCursor(event.key === 'ArrowDown' ? 1 : -1, event.shiftKey);
+    } else if (event.key === ' ' && !/^(BUTTON|INPUT|TEXTAREA)$/.test(target.tagName)) {
+      event.preventDefault();
+      const cursor = this.cursor();
+      if (cursor) this.toggleSelected(cursor);
+    } else if (event.key.toLowerCase() === 'a' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      this.selected.set(new Set(this.selectableIds()));
+    }
+  }
+
+  async downloadSelected(): Promise<void> {
+    if (this.saving()) return;
+    const items = this.picked();
+    if (!items.length) {
+      this.toast.show('Select at least one file.');
+      return;
+    }
+    const count = items.length === 1 ? '1 file' : `${items.length} files`;
+    this.saving.set(true);
+    try {
+      if (this.zip()) {
+        const entries = [];
+        for (const item of items) {
+          entries.push({ name: this.fileName(item), blob: await (await fetch(item.url!)).blob() });
+        }
+        const url = URL.createObjectURL(await buildZip(entries));
+        if (!this.destroyed) {
+          this.downloadItem({ ...items[0], url, name: `quickdot-${this.room.code()}.zip` });
+          this.toast.show(`Zipped ${count}.`);
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      } else {
+        this.toast.show(`Downloading ${count}.`);
+        for (let i = 0; i < items.length && !this.destroyed; i++) {
+          if (i) await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_GAP_MS));
+          if (!this.destroyed) this.downloadItem(items[i]);
+        }
+      }
+    } catch {
+      this.toast.show("Couldn't make the zip. Try again with zip off.", true);
+    } finally {
+      this.saving.set(false);
+    }
   }
 
   @HostListener('document:click')
@@ -622,6 +888,8 @@ export class Room implements OnInit, OnDestroy {
   onEscape(): void {
     if (this.menuFor() !== null || this.roomMenuOpen()) {
       this.closeMenu(true);
+    } else if (this.selecting()) {
+      this.exitSelect();
     }
     this.disarmLeave();
   }

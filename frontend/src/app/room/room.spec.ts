@@ -154,3 +154,75 @@ describe('Room accessibility', () => {
     expect(el.querySelector('.state')?.textContent).toContain('Connected to Quiet Heron');
   });
 });
+
+describe('Room select mode', () => {
+  let fixture: ComponentFixture<Room>;
+  let room: FakeRoomService;
+  let el: HTMLElement;
+
+  const file = (id: string): FeedItem => ({ id, kind: 'file', outgoing: false, senderName: 'Heron', at: Date.now(), name: `${id}.wav`, size: 1024, url: `blob:${id}` });
+  const text: FeedItem = { id: 't', kind: 'text', outgoing: false, senderName: 'Heron', at: Date.now(), text: 'hello' };
+  const checked = () => Array.from(el.querySelectorAll('.pick')).map((b) => b.getAttribute('aria-checked') === 'true');
+  const click = async (selector: string, init: MouseEventInit = {}) => {
+    el.querySelector(selector)!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+    await fixture.whenStable();
+  };
+  const key = async (name: string) => {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true }));
+    await fixture.whenStable();
+  };
+
+  beforeEach(async () => {
+    room = new FakeRoomService();
+    room.items.set([file('a'), text, file('b'), file('c')]);
+    await TestBed.configureTestingModule({
+      imports: [Room],
+      providers: [
+        provideRouter([]),
+        { provide: RoomService, useValue: room },
+        { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({ code: 'AB2CD3' }) } } }
+      ]
+    }).compileComponents();
+    fixture = TestBed.createComponent(Room);
+    el = fixture.nativeElement as HTMLElement;
+    document.body.appendChild(el);
+    await fixture.whenStable();
+  });
+
+  afterEach(() => el.remove());
+
+  it('starts on a press and hold, with the held file selected', async () => {
+    el.querySelector('[data-pick="b"]')!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+    await wait(500);
+    await fixture.whenStable();
+    expect(checked()).toEqual([false, true, false]);
+    expect(el.querySelector('.selcount b')!.textContent).toContain('1 selected');
+  });
+
+  it('starts on Ctrl+click, then a plain click flips one file and does not download it', async () => {
+    await click('[data-pick="a"] .file', { ctrlKey: true });
+    expect(checked()).toEqual([true, false, false]);
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true });
+    el.querySelector('[data-pick="c"] .file')!.dispatchEvent(event);
+    await fixture.whenStable();
+    expect(event.defaultPrevented).toBe(true);
+    expect(checked()).toEqual([true, false, true]);
+  });
+
+  it('arrows select by default and deselect when switched', async () => {
+    await click('[data-pick="a"] .file', { ctrlKey: true });
+    await key('ArrowDown');
+    await key('ArrowDown');
+    expect(checked()).toEqual([true, true, true]);
+    (el.querySelectorAll('.brush button')[2] as HTMLElement).click();
+    await key('ArrowUp');
+    expect(checked()).toEqual([true, false, false]);
+  });
+
+  it('Escape leaves select mode', async () => {
+    await click('[data-pick="a"] .file', { ctrlKey: true });
+    await key('Escape');
+    expect(el.querySelector('.selbar')).toBeNull();
+    expect(el.querySelector('.pick')).toBeNull();
+  });
+});

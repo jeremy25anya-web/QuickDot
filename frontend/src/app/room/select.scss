@@ -1,0 +1,222 @@
+/* =========================================================== select mode */
+
+.roomhead[hidden],
+.composer[hidden] {
+  display: none;
+}
+
+.selhead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 66px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+// .hbtn is positioned for the corners of the room header.
+.selhead .selx {
+  position: static;
+  flex: none;
+}
+
+.selcount {
+  flex: 1;
+  min-width: 0;
+
+  b {
+    display: block;
+    font-family: 'Space Grotesk';
+    font-size: 15px;
+  }
+
+  small {
+    display: block;
+    font-family: 'JetBrains Mono';
+    font-size: 11px;
+    color: var(--ink-faint);
+
+    &.warn {
+      color: var(--signal);
+    }
+  }
+}
+
+.line {
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-radius: calc(var(--radius) + 4px);
+  transition: padding .18s ease, background .15s;
+}
+
+// Phones: a held file must start selecting, not pop up the browser's own menu.
+@media (pointer: coarse) {
+  .line.can {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
+
+.feed.selecting {
+  outline: none;
+
+  .line {
+    padding: 4px 4px 4px 40px;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  .line.can,
+  .line.can .file {
+    cursor: pointer;
+  }
+
+  .line.sel {
+    background: color-mix(in srgb, var(--signal) 10%, transparent);
+  }
+
+  .line.cur {
+    box-shadow: inset 0 0 0 1.5px var(--signal);
+  }
+
+  .line:not(.can) .item {
+    opacity: .45;
+  }
+
+  .dots {
+    display: none;
+  }
+
+  // A tap now selects. Hidden rather than removed, so nothing changes width.
+  .tap,
+  .dl {
+    visibility: hidden;
+  }
+}
+
+.pick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  touch-action: none;
+  border-radius: inherit;
+
+  // With the Move brush there is nothing to paint, so a swipe here scrolls.
+  &.scrolls {
+    touch-action: auto;
+  }
+}
+
+.pdot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1.5px solid var(--ink-faint);
+  border-radius: 50%;
+  color: transparent;
+  transition: background .12s, border-color .12s;
+}
+
+.pick[aria-checked="true"] .pdot {
+  border-color: var(--signal);
+  background: var(--signal);
+  color: var(--on-signal);
+}
+
+.selbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px calc(12px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+  animation: rise .2s ease both;
+}
+
+.selrow {
+  display: flex;
+  gap: 8px;
+}
+
+.selbtn {
+  flex: none;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-soft);
+
+  &:hover {
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+
+  &.arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    padding: 0;
+  }
+
+  &.zipbtn {
+    min-width: 88px;
+  }
+
+  &.on {
+    border-color: var(--ink);
+    color: var(--ink);
+  }
+}
+
+.brush {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper-raised);
+
+  button {
+    flex: 1;
+    min-width: 0;
+    min-height: 36px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-faint);
+
+    &.on {
+      background: var(--solid);
+      color: var(--solid-ink);
+    }
+  }
+}
+
+.seldl {
+  flex: 1;
+  min-height: 44px;
+  border-radius: var(--radius-sm);
+  background: var(--solid);
+  color: var(--solid-ink);
+  font-size: 14px;
+  font-weight: 600;
+
+  &:disabled {
+    opacity: .5;
+  }
+}

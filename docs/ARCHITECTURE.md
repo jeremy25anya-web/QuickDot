@@ -389,3 +389,10 @@ The client's rules for the status line live in `core/delivery.ts`.
 id (sessionStorage) and item id. `RoomService` saves as items settle, restores
 on the first `welcome`, and clears on `leave()`. The client closes with code
 1000 and reason `leave` when leaving on purpose; any other close holds the room.
+
+## Select mode (ADR-0034)
+
+Client only. `core/selection.ts` holds the rules (what can be picked, what a
+step or a drag does), `core/zip.ts` writes the zip, and `room/room.ts` +
+`room/select.scss` handle the gestures and the bars that replace the header and
+composer while selecting. Files come from the blob URLs the feed already holds.

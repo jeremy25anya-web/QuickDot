@@ -1009,3 +1009,23 @@ storage simply get no copy. After a reload a person has a new participant id,
 so a partly confirmed file's Retry may re-send to someone who already has it.
 Held rooms count toward the 5 open rooms per IP until reclaimed. The privacy
 policy must say that a copy is kept on the device before this ships.
+
+## ADR-0034: Select mode and bulk download
+
+**Date:** 2026-12-10 · **Status:** Accepted
+
+**Context:** Saving an album meant saving each track by hand. The owner wanted
+a selection mode where moving up and down selects or deselects, with zip as an
+option rather than the default.
+
+**Decision:** Press and hold a file (or Ctrl/Cmd/Shift+click, or "Select" in
+its menu) to start. A Select / Move / Deselect switch sets what the arrow keys,
+the on-screen arrows and a drag down the circles do; dragging back undoes the
+overshoot; a tap always flips one file. Download saves files one after another,
+400 ms apart. Zip is built in the browser by a small writer of our own
+(`core/zip.ts`, stored entries, no new dependency); names are stripped of path
+characters. No folder picker. Everything is client-side.
+
+**Consequences:** Browsers may ask once to allow multiple downloads. Phone
+browsers vary in how they treat several downloads in a row; zip is the fallback.
+Messages are not selectable.
